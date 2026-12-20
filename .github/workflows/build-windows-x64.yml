@@ -1,0 +1,437 @@
+name: Build Ladybird Windows x64
+
+# Native Windows x86_64 build of this fork (upstream Ladybird master plus this
+# workflow), using upstream's Clang-CL + MSVC + vcpkg route.
+#
+# GitHub-hosted Windows runners have 4 vCPUs and a 6 hour job limit, so the
+# vcpkg dependencies (Qt, Skia, ICU, ANGLE, ...) build in their own job first
+# and are cached; the browser builds in a second job. Caches are saved even
+# after a failure or timeout, so a cold first run that runs out of time can
+# simply be re-run and resumes from the partial cache.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/build-windows-x64.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-x64
+  cancel-in-progress: false
+
+env:
+  # Short path: vcpkg (Qt in particular) breaks on long paths.
+  LB: 'C:/lb'
+  LADYBIRD_SOURCE_DIR: 'C:\lb'
+  VCPKG_BINARY_CACHE: 'C:/lb/Build/caches/vcpkg-binary-cache'
+  CCACHE_DIR: 'C:/lb-cache/ccache'
+  SCCACHE_DIR: 'C:/lb-cache/sccache'
+  SCCACHE_CACHE_SIZE: '1G'
+  SCCACHE_IDLE_TIMEOUT: '0'
+  CCACHE_COMPILERCHECK: '%compiler% -v'
+  # Must be at least the Clang version the runner's MSVC standard library
+  # requires; upstream CI uses Clang 22.
+  LLVM_VERSION: '22.1.8'
+  WASM_TOOLS_VERSION: '1.243.0'
+
+jobs:
+  deps:
+    name: Build dependencies (vcpkg)
+    runs-on: windows-2025
+    timeout-minutes: 360
+    outputs:
+      vcpkg_key: ${{ steps.key.outputs.key }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this fork at C:\lb
+        run: |
+          set -euo pipefail
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git init "${LB}"
+          cd "${LB}"
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Compute the vcpkg cache key
+        id: key
+        working-directory: C:\lb
+        run: |
+          set -euo pipefail
+          HASH=$(git rev-parse HEAD:vcpkg.json HEAD:vcpkg-configuration.json HEAD:Meta/CMake/vcpkg | sha256sum | cut -c1-16)
+          PREFIX="vcpkg-windows-x64-release-${ImageOS:-windows}-llvm${LLVM_VERSION}"
+          echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "key=${PREFIX}-${HASH}" >> "$GITHUB_OUTPUT"
+          echo "vcpkg cache key: ${PREFIX}-${HASH}"
+
+      - name: Restore the vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: ${{ steps.key.outputs.key }}
+          restore-keys: |
+            ${{ steps.key.outputs.key }}-
+            ${{ steps.key.outputs.prefix }}-
+
+      - name: Set up Python
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Set up the toolchain
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        working-directory: C:\lb
+        run: |
+          set -euo pipefail
+          python_bin=$(python Meta/Utils/python_environment.py --print-bin | tr -d '\r')
+          echo "${python_bin}" >> "$GITHUB_PATH"
+          echo "Python environment: ${python_bin}"
+
+          choco install -y --no-progress ccache sccache pkgconfiglite
+          choco install -y --no-progress --force --allow-downgrade llvm --version="${LLVM_VERSION}"
+          echo "C:\Program Files\LLVM\bin" >> "$GITHUB_PATH"
+          VERSION_LINE=$("/c/Program Files/LLVM/bin/clang-cl.exe" --version | head -1)
+          echo "${VERSION_LINE}"
+          if [[ "${VERSION_LINE}" != *"clang version ${LLVM_VERSION}"* ]]; then
+            echo "::error::Expected clang-cl ${LLVM_VERSION}, got: ${VERSION_LINE}"
+            exit 1
+          fi
+
+          if ! rustup toolchain install; then
+            CHANNEL=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml | tr -d '\r')
+            if [ -z "${CHANNEL}" ]; then
+              echo "::error::Could not determine the pinned Rust channel"
+              exit 1
+            fi
+            echo "Reinstalling Rust toolchain ${CHANNEL} from scratch"
+            rustup toolchain uninstall "${CHANNEL}" || rm -rf "$(rustup show home)/toolchains/${CHANNEL}"-*
+            rustup toolchain install
+          fi
+          cargo --version
+          rustc --version
+
+          WASM_NAME="wasm-tools-${WASM_TOOLS_VERSION}-x86_64-windows"
+          curl --fail --location --retry 4 --retry-delay 10 \
+            --output "${RUNNER_TEMP}/${WASM_NAME}.zip" \
+            "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/${WASM_NAME}.zip"
+          python -m zipfile -e "${RUNNER_TEMP}/${WASM_NAME}.zip" "${RUNNER_TEMP}"
+          mv "${RUNNER_TEMP}/${WASM_NAME}" "${RUNNER_TEMP}/wasm-tools"
+          test -f "${RUNNER_TEMP}/wasm-tools/wasm-tools.exe"
+          echo "${RUNNER_TEMP}/wasm-tools" >> "$GITHUB_PATH"
+
+      - name: Set up the Visual Studio environment
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+
+      - name: Prefer the standalone LLVM over the one bundled with Visual Studio
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: echo "C:\Program Files\LLVM\bin" >> "$GITHUB_PATH"
+
+      - name: Configure (builds the vcpkg dependencies)
+        id: configure
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        working-directory: C:\lb
+        timeout-minutes: 300
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          clang-cl --version
+          python Meta/ladybird.py vcpkg --preset Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Ladybird's vcpkg checkout, not the one the VS environment points to.
+          $env:VCPKG_ROOT = Join-Path $PWD 'Build/vcpkg-release'
+          cmake --preset Release -B Build/release -DLADYBIRD_BASELINE_CPU_TARGET=ON -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF
+          if ($LASTEXITCODE -ne 0) {
+            Get-ChildItem -Recurse -Filter 'vcpkg-manifest-install*.log' Build/release -ErrorAction SilentlyContinue |
+              ForEach-Object { Get-Content $_.FullName -Tail 200 }
+            exit $LASTEXITCODE
+          }
+
+      - name: Save the complete vcpkg binary cache
+        if: steps.configure.outcome == 'success'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: ${{ steps.key.outputs.key }}
+
+      # Saved after a failure or timeout too, so the next run resumes.
+      - name: Save the partial vcpkg binary cache
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true' && steps.configure.outcome != 'success' && steps.configure.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: ${{ steps.key.outputs.key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload vcpkg logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: vcpkg-logs
+          path: |
+            C:/lb/Build/release/vcpkg-manifest-install.log
+            C:/lb/Build/release/vcpkg_installed/vcpkg/blds/*/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build:
+    name: Build Ladybird (Windows x86_64)
+    needs: deps
+    runs-on: windows-2025
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this fork at C:\lb
+        run: |
+          set -euo pipefail
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git init "${LB}"
+          cd "${LB}"
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+          git log -1 --oneline
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "PACKAGE=ladybird-windows-x64-${SHORT_SHA}" >> "$GITHUB_ENV"
+
+      - name: Restore the vcpkg binary cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: ${{ needs.deps.outputs.vcpkg_key }}
+          restore-keys: ${{ needs.deps.outputs.vcpkg_key }}-
+
+      - name: Restore the compiler caches
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ${{ env.CCACHE_DIR }}
+            ${{ env.SCCACHE_DIR }}
+          key: compilers-windows-x64-release-${{ github.sha }}
+          restore-keys: compilers-windows-x64-release-
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Set up the toolchain
+        working-directory: C:\lb
+        run: |
+          set -euo pipefail
+          python_bin=$(python Meta/Utils/python_environment.py --print-bin | tr -d '\r')
+          echo "${python_bin}" >> "$GITHUB_PATH"
+          echo "Python environment: ${python_bin}"
+
+          choco install -y --no-progress ccache sccache pkgconfiglite
+          choco install -y --no-progress --force --allow-downgrade llvm --version="${LLVM_VERSION}"
+          echo "C:\Program Files\LLVM\bin" >> "$GITHUB_PATH"
+          VERSION_LINE=$("/c/Program Files/LLVM/bin/clang-cl.exe" --version | head -1)
+          echo "${VERSION_LINE}"
+          if [[ "${VERSION_LINE}" != *"clang version ${LLVM_VERSION}"* ]]; then
+            echo "::error::Expected clang-cl ${LLVM_VERSION}, got: ${VERSION_LINE}"
+            exit 1
+          fi
+
+          if ! rustup toolchain install; then
+            CHANNEL=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml | tr -d '\r')
+            if [ -z "${CHANNEL}" ]; then
+              echo "::error::Could not determine the pinned Rust channel"
+              exit 1
+            fi
+            echo "Reinstalling Rust toolchain ${CHANNEL} from scratch"
+            rustup toolchain uninstall "${CHANNEL}" || rm -rf "$(rustup show home)/toolchains/${CHANNEL}"-*
+            rustup toolchain install
+          fi
+          cargo --version
+          rustc --version
+
+          WASM_NAME="wasm-tools-${WASM_TOOLS_VERSION}-x86_64-windows"
+          curl --fail --location --retry 4 --retry-delay 10 \
+            --output "${RUNNER_TEMP}/${WASM_NAME}.zip" \
+            "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/${WASM_NAME}.zip"
+          python -m zipfile -e "${RUNNER_TEMP}/${WASM_NAME}.zip" "${RUNNER_TEMP}"
+          mv "${RUNNER_TEMP}/${WASM_NAME}" "${RUNNER_TEMP}/wasm-tools"
+          test -f "${RUNNER_TEMP}/wasm-tools/wasm-tools.exe"
+          echo "${RUNNER_TEMP}/wasm-tools" >> "$GITHUB_PATH"
+
+      - name: Set up the Visual Studio environment
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+
+      - name: Prefer the standalone LLVM over the one bundled with Visual Studio
+        run: echo "C:\Program Files\LLVM\bin" >> "$GITHUB_PATH"
+
+      # The update check is off: it would point Windows users at official
+      # releases that have no Windows build.
+      - name: Configure
+        working-directory: C:\lb
+        timeout-minutes: 60
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          clang-cl --version
+          ccache -M 2G
+          ccache -z
+          python Meta/ladybird.py vcpkg --preset Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VCPKG_ROOT = Join-Path $PWD 'Build/vcpkg-release'
+          cmake --preset Release -B Build/release -DLADYBIRD_BASELINE_CPU_TARGET=ON -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF
+          if ($LASTEXITCODE -ne 0) {
+            Get-ChildItem -Recurse -Filter 'vcpkg-manifest-install*.log' Build/release -ErrorAction SilentlyContinue |
+              ForEach-Object { Get-Content $_.FullName -Tail 200 }
+            exit $LASTEXITCODE
+          }
+
+      # Only what the package contains; the test suites are not needed for it.
+      - name: Build
+        working-directory: C:\lb
+        timeout-minutes: 255
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          cmake --build Build/release --parallel 4 --target ladybird WebDriver
+          exit $LASTEXITCODE
+
+      - name: Compiler cache stats
+        if: always()
+        run: |
+          ccache -s || true
+          sccache --stop-server || true
+
+      - name: Install, smoke-test and package
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          cmake --install C:/lb/Build/release --component ladybird_Runtime --prefix C:/lb/Install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $required = @(
+            'bin/ladybird.exe',
+            'bin/ladybird-driver.exe',
+            'bin/ladybird-hub.exe',
+            'bin/ladybird-render.exe',
+            'bin/ladybird-net.exe',
+            'bin/ladybird-gpu.exe',
+            'bin/ladybird-audio.exe',
+            'bin/ladybird-media.exe',
+            'bin/ladybird-image.exe',
+            'bin/ladybird-camera.exe',
+            'bin/ladybird-probe.exe',
+            'bin/ladybird-video.exe',
+            'bin/ladybird-webrtc.exe',
+            'bin/qt.conf',
+            'bin/plugins/platforms/qwindows.dll',
+            'share/Lagom/themes/Default.ini'
+          )
+          foreach ($file in $required) {
+            $path = Join-Path 'C:/lb/Install' $file
+            if (-not (Test-Path $path)) { throw "Installed package is missing $file" }
+            Write-Host "found $file ($((Get-Item $path).Length) bytes)"
+          }
+          Get-ChildItem C:/lb/Install | Format-Table Name, Length
+
+          # Headless smoke test: render a local page to text with the
+          # installed binaries, exactly as packaged.
+          $smoke = Join-Path $env:RUNNER_TEMP 'ladybird-smoke.html'
+          Set-Content -Path $smoke -Value '<!doctype html><title>smoke</title><p>LADYBIRD_WINDOWS_SMOKE_OK</p>'
+          $env:LADYBIRD_ATTACH_CONSOLE = '1'
+          $stdout = Join-Path $env:RUNNER_TEMP 'smoke-stdout.txt'
+          $stderr = Join-Path $env:RUNNER_TEMP 'smoke-stderr.txt'
+          $proc = Start-Process -FilePath 'C:/lb/Install/bin/ladybird.exe' -PassThru -NoNewWindow `
+            -ArgumentList @('--temporary-profile', '--headless=text', "file:///$($smoke -replace '\\','/')") `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          if (-not $proc.WaitForExit(120000)) {
+            $proc.Kill()
+            throw 'Headless smoke test timed out after 120 seconds'
+          }
+          $output = (Get-Content $stdout -Raw -ErrorAction SilentlyContinue) + (Get-Content $stderr -Raw -ErrorAction SilentlyContinue)
+          Write-Host $output
+          if ($proc.ExitCode -ne 0) { throw "Headless smoke test exited with code $($proc.ExitCode)" }
+          if ($output -notmatch 'LADYBIRD_WINDOWS_SMOKE_OK') {
+            throw 'Headless smoke test did not render the test page'
+          }
+          Write-Host 'Headless smoke test passed.'
+
+          $package = $env:PACKAGE
+          @"
+          Ladybird for Windows x86_64 (unofficial build)
+          ==============================================
+
+          Run bin\ladybird.exe. No installation is needed; keep the whole
+          folder together, the helper processes and Qt plugins live beside
+          the browser executable.
+
+          This is not an official Ladybird release. Ladybird's native
+          Windows port is experimental upstream: expect crashes and
+          missing features. This build does not check for updates.
+
+          Source: https://github.com/${{ github.repository }}
+          Commit: ${{ github.sha }}
+          Built by: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          "@ | Set-Content -Path 'C:/lb/Install/README-WINDOWS.txt'
+          $zip = Join-Path $env:RUNNER_TEMP "$package.zip"
+          Push-Location C:/lb
+          try {
+            & 7z a -tzip -mx=5 -mmt=on $zip Install | Select-Object -Last 5
+            if ($LASTEXITCODE -ne 0) { throw "7z packaging failed with code $LASTEXITCODE" }
+          } finally { Pop-Location }
+          # Rename the top-level folder inside the zip from Install to the package name.
+          & 7z rn $zip Install $package | Select-Object -Last 3
+          if ($LASTEXITCODE -ne 0) { throw "7z rename failed with code $LASTEXITCODE" }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "$hash  $package.zip" | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt')
+          Write-Host "Package: $zip ($((Get-Item $zip).Length) bytes)"
+          Write-Host "SHA256: $hash"
+
+      - name: Upload the Windows package
+        if: always() && env.PACKAGE != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.PACKAGE }}
+          path: |
+            ${{ runner.temp }}/${{ env.PACKAGE }}.zip
+            ${{ runner.temp }}/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Save the compiler caches
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ${{ env.CCACHE_DIR }}
+            ${{ env.SCCACHE_DIR }}
+          key: compilers-windows-x64-release-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-logs
+          path: |
+            C:/lb/Build/release/vcpkg-manifest-install.log
+            C:/lb/Build/release/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 7

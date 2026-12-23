@@ -23,7 +23,6 @@
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibWeb/Animations/RecordHandles.h>
-#include <LibWeb/Bindings/Node.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CountersSet.h>
@@ -68,7 +67,6 @@
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/Internal/Algorithms.h>
 #include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/FileAPI/FileList.h>
 #include <LibWeb/HTML/CommandEvent.h>
@@ -611,6 +609,14 @@ static void pin_bound_box_style_records_for_detachment(Node& node)
     });
 }
 
+static bool is_list_item_for_renumbering(Element const& element)
+{
+    if (element.is_html_li_element())
+        return true;
+    auto const* box = element.style_group<CSS::ComputedValues::BoxValues>();
+    return box && CSS::display_from_ffi_display(box->display).is_list_item();
+}
+
 // NB: The items a list holds are those below it in the flat tree, which layout builds lists from: those in the shadow
 //     tree of a host, and those assigned to a slot that has assigned nodes, in place of its own children.
 static bool flat_tree_descendants_hold_list_item(Element const& parent)
@@ -619,8 +625,7 @@ static bool flat_tree_descendants_hold_list_item(Element const& parent)
         auto const* element = as_if<Element>(node);
         if (!element)
             return false;
-        auto style = element->computed_style();
-        return element->is_html_li_element() || (style && style->display().is_list_item()) || flat_tree_descendants_hold_list_item(*element);
+        return is_list_item_for_renumbering(*element) || flat_tree_descendants_hold_list_item(*element);
     };
     if (auto const* slot = as_if<HTML::HTMLSlotElement>(parent); slot && !HTML::assigned_nodes_internal(*slot).is_empty())
         return any_of(HTML::assigned_nodes_internal(*slot), [&](auto const& node) { return holds_list_item(*node); });
@@ -637,11 +642,9 @@ bool Node::schedule_list_item_renumber_for_removal()
     auto* element = as_if<Element>(*this);
     if (!element)
         return false;
-    auto style = element->computed_style();
     // A removed list item can renumber the list-item counter for its list owner's whole list. Removing the final item
     // from a forward counter does not change any surviving counter value.
-    if ((is_html_li_element() || (style && style->display().is_list_item()))
-        && !final_direct_list_item_does_not_renumber_existing_content(*element)) {
+    if (is_list_item_for_renumbering(*element) && !final_direct_list_item_does_not_renumber_existing_content(*element)) {
         element->schedule_list_item_renumber_for_list_owner();
         return true;
     }
@@ -845,8 +848,8 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(GC::Ptr<Document> document, 
     // 1. Assert: node is not a document or node is document.
     VERIFY(!is_document() || this == document.ptr());
 
-    // NB: libweb_rust runs the rest, see Rust/src/dom/clone.rs. The list holds the nodes whose children it clones,
-    //     and their copies.
+    // NB: libweb_rust runs the rest, see Rust/src/dom/clone.rs. Deeper walks use the list to root
+    //     suspended parents and their copies.
     RustFFI::HookException exception {};
     RootedNodeList copies;
     GC::Ptr<Node> copy;
@@ -2057,6 +2060,14 @@ Layout::Node const* Node::unsafe_layout_node(Layout::BegunRead const& read) cons
 
 void Node::set_needs_repaint(InvalidateDisplayList should_invalidate_display_list)
 {
+    // OPTIMIZATION: Keeping the display list produces no box marks. Request the frame
+    //               without sending empty marks to the layout host.
+    if (should_invalidate_display_list == InvalidateDisplayList::No) {
+        auto& document = this->document();
+        if (NodeIdentity::of(*this) && document.layout_node_arena_if_created())
+            document.set_needs_repaint(Badge<Node> {}, should_invalidate_display_list);
+        return;
+    }
     mark_box(Painting::repaint_marks(should_invalidate_display_list));
 }
 
@@ -2127,28 +2138,6 @@ ErrorOr<Utf16String> Node::accessible_name(Document const& document, ShouldCompu
     Layout::ForcedReadScope read { document };
     AccessibleNameContext context { read, document };
     return Utf16String::adopt_raw(RustFFI::rust_html_accessible_name(this, &context, should_compute_role == ShouldComputeRole::Yes));
-}
-
-bool Node::has_inclusive_ancestor_with_display_none_ignoring_animations() const
-{
-    // NB: Only each ancestor's display matters here, so read it out of the record's box group
-    //     payload instead of materializing a full style record view.
-    // NB: A slottable is below the slot it is assigned to, which is not among its ancestors in the DOM.
-    for (auto const* ancestor = this; ancestor;) {
-        auto const* ancestor_element = as_if<Element>(ancestor);
-        if (!ancestor_element) {
-            ancestor = ancestor->parent_or_shadow_host();
-            continue;
-        }
-        if (ancestor_element->installed_style().display_is_none_ignoring_animations())
-            return true;
-        // NB: A child of a shadow host that no slot takes is not in the flat tree, so it generates no box, as if it
-        //     were below a display:none element.
-        if (auto parent = ancestor_element->parent_element(); parent && parent->shadow_root() && !ancestor_element->has_assigned_slot())
-            return true;
-        ancestor = ancestor_element->element_to_inherit_style_from({}).ptr();
-    }
-    return false;
 }
 
 GC::Ptr<ShadowRoot> Node::containing_shadow_root()
@@ -3059,11 +3048,11 @@ public:
             facts.offset_y = CSSPixels { mouse_event->offset_y }.raw_value();
         }
         facts.is_editable_or_editing_host = as<Element>(*element).is_editable_or_editing_host();
-        facts.user_involvement = static_cast<u8>(HTML::user_navigation_involvement(*event));
+        facts.user_involvement = static_cast<RustFFI::UserNavigationInvolvement>(HTML::user_navigation_involvement(*event));
         return facts;
     }
 
-    static void follow_the_hyperlink(Node* element, size_t hyperlink_suffix, u8 user_involvement, u8 in_new_top_level_traversable)
+    static void follow_the_hyperlink(Node* element, size_t hyperlink_suffix, RustFFI::UserNavigationInvolvement user_involvement, u8 in_new_top_level_traversable)
     {
         Optional<Utf16String> suffix;
         if (hyperlink_suffix)
@@ -3071,7 +3060,7 @@ public:
         as<Element>(*element).follow_the_hyperlink(move(suffix), static_cast<HTML::UserNavigationInvolvement>(user_involvement), static_cast<Element::InNewTopLevelTraversable>(in_new_top_level_traversable));
     }
 
-    static void download_the_hyperlink(Node* element, size_t hyperlink_suffix, u8 user_involvement)
+    static void download_the_hyperlink(Node* element, size_t hyperlink_suffix, RustFFI::UserNavigationInvolvement user_involvement)
     {
         Optional<Utf16String> suffix;
         if (hyperlink_suffix)
@@ -3261,15 +3250,10 @@ public:
         VERIFY_NOT_REACHED();
     }
 
-    static void update_layout_for_caret_navigation(Node* node)
+    static void update_layout_if_needed_for_node(Node* node, RustFFI::LayoutRead read)
     {
-        node->document().update_layout_if_needed_for_node(*node, UpdateLayoutReason::CursorLineNavigation);
-    }
-
-    static void const* resolved_value(Node* element, u16 property)
-    {
-        auto value = Editing::resolved_value(*element, static_cast<CSS::PropertyID>(property));
-        return value ? CSS::StyleValueFFI::rust_style_value_retain(value->rust_style_value_data()) : nullptr;
+        auto reason = read == RustFFI::LayoutRead::CaretGeometry ? UpdateLayoutReason::CursorLineNavigation : UpdateLayoutReason::NavigableSelectedText;
+        node->document().update_layout_if_needed_for_node(*node, reason);
     }
 
     static void const* inline_style_declarations(Node* element)
@@ -3454,9 +3438,6 @@ public:
         switch (action) {
         case RustFFI::FocusAction::SetFocusChangedDuringOngoingNavigation:
             HTML::relevant_window(*node).navigation()->set_focus_changed_during_ongoing_navigation(value != 0);
-            return;
-        case RustFFI::FocusAction::RequestFocusVisibilityForFocusedElement:
-            as<Document>(*node).request_focus_visibility_for_focused_element(value != 0);
             return;
         case RustFFI::FocusAction::RecordFocusTrigger: {
             auto focus_trigger = static_cast<HTML::FocusTrigger>(value & 0xf);
@@ -4017,8 +3998,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .fire_beforetoggle_event = RustDOMHooks::fire_beforetoggle_event,
         .close_watcher_manager = RustDOMHooks::close_watcher_manager,
         .window_step = RustDOMHooks::window_step,
-        .update_layout_for_caret_navigation = RustDOMHooks::update_layout_for_caret_navigation,
-        .resolved_value = RustDOMHooks::resolved_value,
+        .update_layout_if_needed_for_node = RustDOMHooks::update_layout_if_needed_for_node,
         .inline_style_declarations = RustDOMHooks::inline_style_declarations,
         .fire_an_untrusted_synthetic_click_event = RustDOMHooks::fire_an_untrusted_synthetic_click_event,
         .focus_step = RustDOMHooks::focus_step,
@@ -4045,6 +4025,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .image_step = HTML::HTMLImageElement::rust_image_step,
         .image_request_step = HTML::HTMLImageElement::rust_image_request_step,
         .queue_image_continuation = HTML::web_rust_html_image_queue_continuation,
+        .invoke_image_lazy_load_resumption_steps = HTML::web_rust_html_image_invoke_lazy_load_resumption_steps,
         .decoded_image_vector_natural_size = HTML::web_rust_decoded_image_data_vector_natural_size,
         .create_image_client_set = web_rust_css_image_resources_create_client_set,
         .drop_image_client_set = web_rust_css_image_resources_drop_client_set,
@@ -4072,9 +4053,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .editing_history_state_changed = Editing::RustEditingHooks::editing_history_state_changed,
         .set_inline_style_property = Editing::RustEditingHooks::set_inline_style_property,
         .parse_a_css_color = Editing::RustEditingHooks::parse_a_css_color,
-        .author_style_sheet_sets_white_space = Editing::RustEditingHooks::author_style_sheet_sets_white_space,
         .create_contextual_fragment = Editing::RustEditingHooks::create_contextual_fragment,
-        .inline_style_without_redundant_declarations = Editing::RustEditingHooks::inline_style_without_redundant_declarations,
         .materialized_legacy_font_color = Editing::RustEditingHooks::materialized_legacy_font_color,
         .script_edits_for_the_user = Editing::RustEditingHooks::script_edits_for_the_user,
         .did_make_user_edit = Editing::RustEditingHooks::did_make_user_edit,

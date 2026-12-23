@@ -36,6 +36,7 @@ mod url_test_stubs;
 pub(crate) use libcompositing_rust::fast_hash;
 
 pub(crate) mod animations;
+pub mod crypto;
 pub(crate) mod css;
 pub mod dom;
 pub mod editing;
@@ -45,6 +46,7 @@ pub(crate) mod mathml;
 pub(crate) mod namespace;
 pub(crate) mod paint_stage;
 pub(crate) mod painting;
+pub(crate) mod platform;
 pub(crate) mod render_state;
 pub mod selection;
 pub(crate) mod stage;
@@ -57,7 +59,7 @@ pub mod web_audio;
 // What libweb_bindings_rust, whose interfaces are implemented in Rust, uses of this crate.
 pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
-pub use css::declaration_block::DeclarationBlock as NativeDeclarationBlock;
+pub use css::declaration_block::{CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock};
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
 pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult, MediaQueries as NativeMediaQueries};
 pub use css::parser::syntax_parser::is_accepted_position_try_property;
@@ -66,6 +68,23 @@ pub use css::parser::value_parser::{
 };
 pub use css::rule::cssom;
 pub use css::rule::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RuleRemovalResult};
+/// The state and the steps of font faces and font computers that are not objects.
+pub mod fonts {
+    pub use crate::css::media_features::FfiViewportSize;
+    pub use crate::css::style::font_computer::{AddFontFaces, FontComputerState};
+    pub use crate::css::style::font_face_descriptors::{FontDisplay, FontFaceDescriptor, FontFaceKey, FontFaceValues};
+    pub use crate::css::style::font_face_snapshot::{FontFaceGroup, FontFaceTable, PublishedFontFace};
+    pub use crate::css::style::font_face_sources::{FontLoadKey, LoadableFontSource, loadable_font_sources};
+    pub use crate::css::style::sheet_fonts::{
+        FontFaceRuleDescriptors, FontFaceRuleId, FontRule, effective_font_face_rules, families_with_font_values,
+        font_face_rules_of_document, font_rules, font_rules_of_rule, length_resolution_context_of_document,
+        set_font_face_rule_descriptor,
+    };
+    pub use crate::css::style::{PublishedFontFaces, scope_sheets::ScopeSheet};
+    pub use crate::css::style_compute::FfiLengthResolutionContext;
+}
+pub use css::style::applied_rules;
+pub use css::style::computed_style_read;
 pub use css::style::scope_sheets;
 pub use css::style::sheet_input;
 pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
@@ -127,6 +146,7 @@ pub use css::typed_om;
 pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;
 pub use svg::animation as svg_animation;
+pub use svg::svg_length_value;
 pub use svg::svg_svg_element::{
     current_translate_is_writable as svg_current_translate_is_writable,
     set_current_translate as svg_set_current_translate,

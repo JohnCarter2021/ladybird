@@ -36,6 +36,7 @@ if (BUILD_TESTING AND NOT WIN32)
     # The browser's UI runs on Qt's offscreen platform here, with no display. The macOS UI takes every window for an
     # AppKit view, which only the Cocoa platform makes.
     if (LINUX)
+        ladybird_python_test(test-webdriver-bookmarks-page.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-graphical-picture-in-picture.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-graphical-pointer-actions.py ARGS $<TARGET_FILE:WebDriver>)
     endif()
@@ -146,9 +147,7 @@ if (APPLE OR LINUX)
         TestCrashReport.cpp
         TestCrashReportReview.cpp
         TestCrashReportStore.cpp
-        TestFontService.cpp
         TestOpenLocalFileForRenderer.cpp
-        TestRendererFontService.cpp
     )
 endif()
 
@@ -197,6 +196,7 @@ if (NOT WIN32)
         TestCrashReportSubmission.cpp
         TestExtensionCommands.cpp
         TestExtensionIdentity.cpp
+        TestExternalURLNavigation.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
         TestFindInPageResults.cpp
@@ -206,6 +206,7 @@ if (NOT WIN32)
         TestFullPageScreenshot.cpp
         TestGamepadExposure.cpp
         TestHTTPAuthentication.cpp
+        TestHeadlessTestEnvironment.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
         TestInspectDOMTree.cpp
@@ -220,12 +221,18 @@ if (NOT WIN32)
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
+        TestRendererAllocatedIds.cpp
         TestRendererAttentionClaims.cpp
         TestRendererClipboardFormats.cpp
         TestRendererCookieAccess.cpp
+        TestRendererExtensionTeardown.cpp
         TestRendererOriginClaims.cpp
+        TestRendererPermissionSnapshots.cpp
+        TestRendererPostedMessages.cpp
         TestRendererResponseBodyClaims.cpp
+        TestRendererTraversals.cpp
         TestRendererViolationReports.cpp
+        TestRendererWebDriverContext.cpp
         TestRequestServerClientSessions.cpp
         TestRequestServerDiskCaches.cpp
         TestRequestServerRelaunchFailure.cpp
@@ -239,6 +246,7 @@ if (NOT WIN32)
         TestViewSource.cpp
         TestWebCompatReport.cpp
         TestWebContentRelaunchFailure.cpp
+        TestWorkerSettings.cpp
     )
     list(APPEND TEST_SOURCES ${HEADLESS_TEST_SOURCES})
 endif()
@@ -262,6 +270,9 @@ endif()
 
 if ((APPLE OR LINUX) AND cpptrace_FOUND AND LADYBIRD_ENABLE_CPPTRACE)
     set_property(SOURCE TestCrashReport.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_HAS_CPPTRACE=1)
+    if (CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT LADYBIRD_GENERATE_SYMBOL_FILES)
+        set_property(SOURCE TestCrashReport.cpp APPEND PROPERTY COMPILE_OPTIONS -g1)
+    endif()
 endif()
 
 if (LINUX AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")

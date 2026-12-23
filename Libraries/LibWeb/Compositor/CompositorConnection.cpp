@@ -18,10 +18,10 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/Typeface.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/File.h>
 #include <LibIPC/Limits.h>
 #include <LibIPC/Transport.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Canvas/PredefinedColorSpace.h>
@@ -69,11 +69,11 @@ void CompositorConnection::ensure_video_presentation_channel()
     dbgln_if(VIDEO_PRESENTATION_CHANNEL_DEBUG, "WebContent: asked the Browser for a video presentation channel to the Compositor");
 }
 
-void CompositorConnection::attach_render_clock(IPC::TransportHandle handle)
+void CompositorConnection::attach_render_clock(IPC::ChannelEnd<RenderClockClientEndpoint> const& end)
 {
     if (!can_send_message_to_compositor())
         return;
-    if (auto result = RenderClock::the().attach(move(handle)); result.is_error())
+    if (auto result = RenderClock::the().attach(end); result.is_error())
         dbgln("Failed to attach the render clock to the compositor: {}", result.error());
 }
 
@@ -282,7 +282,7 @@ void CompositorConnection::ensure_image_decoder_channel()
     if (m_image_decoder_channel_client_generation == image_codec.client_generation())
         return;
 
-    auto channel_or_error = IPC::TransportHandle::create_pair();
+    auto channel_or_error = IPC::create_channel<ImageDecoderServerEndpoint, ImageDecoderClientEndpoint>();
     if (channel_or_error.is_error()) {
         dbgln("Failed to create an image decoder channel for the Compositor: {}", channel_or_error.error());
         return;
@@ -390,45 +390,11 @@ bool CompositorConnection::register_image_frames(ReadonlySpan<Gfx::DecodedImageF
     return register_image_frames_with_compositor(*m_poster, image_frames);
 }
 
-Optional<Web::Compositor::PlaceholderCanvasLink> CompositorConnection::allocate_placeholder_canvas()
-{
-    if (!can_send_message_to_compositor())
-        return {};
-
-    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::AllocatePlaceholderCanvas>();
-    if (!response) {
-        did_lose_compositor();
-        return {};
-    }
-    return Web::Compositor::PlaceholderCanvasLink { response->canvas_id(), response->secret() };
-}
-
-void CompositorConnection::release_placeholder_canvas(Compositing::CanvasId canvas_id)
-{
-    if (!can_send_message_to_compositor())
-        return;
-    async_release_placeholder_canvas(canvas_id);
-}
-
 void CompositorConnection::commit_placeholder_canvas(Web::Compositor::PlaceholderCanvasLink link, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize size, bool origin_clean)
 {
     if (!can_send_message_to_compositor())
         return;
     async_commit_placeholder_canvas(link.canvas_id, link.secret, source_canvas_id, size, origin_clean);
-}
-
-Web::Compositor::PlaceholderCanvasPixels CompositorConnection::get_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect)
-{
-    if (!can_send_message_to_compositor())
-        return {};
-
-    auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::GetPlaceholderCanvasPixels>(canvas_id, rect);
-    if (!response) {
-        did_lose_compositor();
-        return {};
-    }
-    auto pixels = response->take_pixels();
-    return { pixels.is_valid() ? pixels.bitmap() : nullptr, response->origin_clean() };
 }
 
 bool CompositorConnection::rasterize_image(Layout::RustFFI::FfiImageRasterization const& image, NonnullRefPtr<Gfx::Bitmap> target)
@@ -507,27 +473,10 @@ void CompositorConnection::bring_video_sink_up_to_date(Compositing::VideoSinkHan
 {
     if (!can_send_message_to_compositor())
         return;
-    auto token = m_next_video_sink_up_to_date_token++;
-    async_bring_video_sink_up_to_date(video_sink_handle, token);
-    while (true) {
-        OwnPtr<Messages::CompositorWebContentClient::VideoSinkIsUpToDate> answer;
-        if (deadline.has_value())
-            answer = wait_for_specific_endpoint_message_until<Messages::CompositorWebContentClient::VideoSinkIsUpToDate>(deadline.value());
-        else
-            answer = wait_for_specific_endpoint_message<Messages::CompositorWebContentClient::VideoSinkIsUpToDate>();
-        if (!answer) {
-            if (!is_open())
-                did_lose_compositor();
-            return;
-        }
-        if (answer->token() == token)
-            return;
-    }
-}
-
-void CompositorConnection::video_sink_is_up_to_date(u64)
-{
-    // CompositorConnection::bring_video_sink_up_to_date() waits for its answer, and an answer it gave up on goes nowhere.
+    using Request = Messages::CompositorWebContentServer::BringVideoSinkUpToDate;
+    auto answer = deadline.has_value() ? send_sync_until<Request>(deadline.value(), video_sink_handle) : send_sync_but_allow_failure<Request>(video_sink_handle);
+    if (!answer && !is_open())
+        did_lose_compositor();
 }
 
 void CompositorConnection::invalidate_keyboard_scroll_state(Web::CompositorContextId context_id, u64 generation)
@@ -774,20 +723,15 @@ void CompositorConnection::prepare_remote_descendants_for_screenshot(Web::Compos
         callback();
         return;
     }
-    m_remote_descendant_preparations.set(request_id, move(callback));
-    async_prepare_remote_descendants_for_screenshot(request_id, context_id);
+    async_prepare_remote_descendants_for_screenshot(request_id, context_id, m_remote_descendant_preparations.track([callback = move(callback)](IPC::ReplyOr<void>) {
+        callback();
+    }));
 }
 
-void CompositorConnection::remote_descendants_prepared_for_screenshot(Compositing::ScreenshotRequestId request_id)
+void CompositorConnection::did_finish_keyboard_scroll(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)
 {
-    if (auto callback = m_remote_descendant_preparations.take(request_id); callback.has_value())
-        (*callback)();
-}
-
-void CompositorConnection::key_event(u64 page_id, Web::KeyEvent event)
-{
-    if (on_key_event)
-        on_key_event(Web::PageId { page_id }, move(event));
+    if (on_keyboard_scroll_finished)
+        on_keyboard_scroll_finished(dispatch_id, performed_default_action, user_input_scroll_count_with_nothing_to_scroll);
 }
 
 void CompositorConnection::pinch_event(u64 page_id, Web::PinchEvent event)
@@ -859,7 +803,7 @@ void CompositorConnection::placeholder_canvas_committed(Compositing::CanvasId ca
     Web::HTML::HTMLCanvasElement::placeholder_frame_committed(canvas_id, size, origin_clean);
 }
 
-void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vector<Web::CompositorContextId> context_ids)
+void CompositorConnection::paint_contexts_for_screenshot(Vector<Web::CompositorContextId> context_ids, IPC::Reply<> reply)
 {
     // The compositor names a context before those below it, and each is painted after them, as a rendering update would.
     GC::RootVector<GC::Ref<Web::HTML::LocalNavigable>> navigables;
@@ -885,7 +829,7 @@ void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vec
     // The frames reach the compositor on this connection once the Paint thread has handed them over, ahead of the
     // answer.
     Web::HTML::main_thread_event_loop().take_committed_frames_in();
-    async_did_paint_contexts_for_screenshot(preparation_id);
+    reply();
 }
 
 void CompositorConnection::did_lose_compositor()
@@ -900,9 +844,7 @@ void CompositorConnection::did_lose_compositor()
     if (on_compositor_lost)
         on_compositor_lost();
 
-    // Nothing will answer the preparations now, and a screenshot that waits for one goes on without a compositor.
-    for (auto& [_, callback] : exchange(m_remote_descendant_preparations, {}))
-        callback();
+    m_remote_descendant_preparations.cancel_all();
 }
 
 bool CompositorConnection::can_send_message_to_compositor() const

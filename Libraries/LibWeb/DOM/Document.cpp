@@ -40,8 +40,6 @@
 #include <LibUnicode/Segmenter.h>
 #include <LibWeb/ARIA/AttributeNames.h>
 #include <LibWeb/Animations/RecordHandles.h>
-#include <LibWeb/Bindings/CSS.h>
-#include <LibWeb/Bindings/Document.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -49,7 +47,6 @@
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/HighlightRegistry.h>
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/Invalidation/LinkInvalidator.h>
@@ -66,7 +63,6 @@
 #include <LibWeb/CSS/StyleSheetImport.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ComputationContext.h>
 #include <LibWeb/CSS/StyleValues/StyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/CSS/VisualViewport.h>
@@ -98,7 +94,6 @@
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/ProcessingInstruction.h>
 #include <LibWeb/DOM/Range.h>
-#include <LibWeb/DOM/SelectorQuery.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/DOM/Utils.h>
@@ -220,6 +215,8 @@
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/WebLocks/AbstractOperations.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
+#include <LibWebCommon/Bindings/CSS.h>
+#include <LibWebCommon/Bindings/Document.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/ContentSecurityPolicy/Policy.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
@@ -834,11 +831,10 @@ GC::Ref<Document> Document::create_for_fragment_parsing(Page& page, GC::Ref<Even
 Document::Document(RustMadePrefix prefix, Page& page, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url, TemporaryDocumentForFragmentParsing temporary_document_for_fragment_parsing)
     : ParentNode(prefix)
     , m_page(page)
-    , m_font_computer(GC::Heap::the().allocate<CSS::FontComputer>(*this))
     , m_url(url)
     , m_relevant_global_event_target(relevant_global_event_target)
     , m_commit_messages(make<CommitMessages>(*this))
-    , m_fonts(CSS::FontFaceSet::create(relevant_settings_object()))
+    , m_font_computer(*CSS::web_css_font_computer_create(*this, relevant_settings_object()))
     , m_temporary_document_for_fragment_parsing(temporary_document_for_fragment_parsing == TemporaryDocumentForFragmentParsing::Yes)
 {
     m_rust_custom_property_registry = CSS::ComputedValuesFFI::rust_custom_property_registry_create();
@@ -1095,10 +1091,9 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_history);
     visitor.visit(m_navigation_timing_entry);
     visitor.visit(m_style_computer);
-    visitor.visit(m_font_computer);
     visitor.visit(m_browsing_context);
 
-    visitor.visit(m_fonts);
+    visitor.visit(m_font_computer);
     visitor.visit(m_highlight_registry);
     visitor.visit(m_find_in_page_active_match);
     visitor.visit(m_find_in_page_highlighted_matches);
@@ -1129,7 +1124,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     }
 
     m_anchor_name_map.visit_edges(visitor);
-    visitor.visit(m_query_selector_result_cache);
     if (m_layout_node_arena)
         m_layout_node_arena->visit_edges(visitor);
 
@@ -2794,8 +2788,6 @@ void Document::set_quirks_mode(QuirksMode mode)
 
     // Quirks mode changes how id and class selectors match, so cached query results must not survive it.
     bump_dom_tree_version();
-    if (m_query_selector_result_cache)
-        m_query_selector_result_cache->clear();
 
     // The data that new elements can adopt holds declarations of style attributes parsed in the old mode.
     drop_shared_element_data_cache();
@@ -2869,6 +2861,8 @@ void Document::invalidate_style_for_viewport_change(CSSPixelSize previous_viewpo
         m_custom_property_environments_need_republishing = true;
         CSS::StyleEngineFFI::style_engine_record_custom_property_registration_change(style_engine.host());
     }
+
+    CSS::StyleEngineFFI::rust_invalidate_counter_styles_that_read_the_viewport(this);
 
     // The viewport is one of the document's published inputs, and the style engine drives a record
     // that read it again once it moves, so the readers are rows the engine settles. They are still
@@ -3670,12 +3664,6 @@ void Document::dispatch_boundary_events(GC::Ptr<Node> old_hovered_node, GC::Ptr<
     }
 }
 
-// https://drafts.csswg.org/css-font-loading/#font-source
-GC::Ref<CSS::FontFaceSet> Document::fonts()
-{
-    return m_fonts;
-}
-
 GC::Ref<CSS::HighlightRegistry> Document::highlight_registry()
 {
     if (!m_highlight_registry)
@@ -3754,14 +3742,17 @@ void RustFFI::web_dom_document_schedule_html_parser_end_check(Node* document)
     as<Document>(*document).schedule_html_parser_end_check();
 }
 
-void* RustFFI::web_dom_document_delay_the_load_event(Node* document)
+void RustFFI::web_dom_document_did_change_number_of_things_delaying_the_load_event(Node* node, size_t number)
 {
-    return new DocumentLoadEventDelayer(as<Document>(*document));
+    auto& document = as<Document>(*node);
+    set_rendering_pending(document, RenderingPendingReason::LoadEventDelayers, number);
+    document.page().client().page_did_update_resource_count(number);
 }
 
-void RustFFI::web_dom_document_stop_delaying_the_load_event(void* delayer)
+void RustFFI::web_dom_document_report_navigable_state_to_remote_container(Node* document)
 {
-    delete static_cast<DocumentLoadEventDelayer*>(delayer);
+    if (auto navigable = document->navigable())
+        navigable->report_state_to_remote_container();
 }
 
 DocumentType const* Document::doctype() const
@@ -3834,13 +3825,6 @@ void Document::note_keyboard_interaction()
         return;
     auto indicated_focus = focused_element_indicates_focus();
     m_last_user_focus_was_by_pointer = false;
-    publish_focus_visibility_change(indicated_focus);
-}
-
-void Document::request_focus_visibility_for_focused_element(bool focus_visible)
-{
-    auto indicated_focus = focused_element_indicates_focus();
-    set_requested_focus_visibility(focused_area(), focus_visible);
     publish_focus_visibility_change(indicated_focus);
 }
 
@@ -4596,12 +4580,6 @@ Page const& Document::page() const
     return m_page;
 }
 
-// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
-bool Document::is_completely_loaded() const
-{
-    return m_completely_loaded_time.has_value();
-}
-
 // https://w3c.github.io/navigation-timing/#queue-the-navigation-timing-entry
 void Document::queue_navigation_timing_entry()
 {
@@ -4627,8 +4605,8 @@ void Document::completely_finish_loading()
     //         loading before they are activated. The timestamp must still be recorded so
     //         that activate_history_entry can detect this and re-trigger the container
     //         notification steps.
-    if (!m_completely_loaded_time.has_value()) {
-        m_completely_loaded_time = AK::UnixDateTime::now();
+    if (!is_completely_loaded()) {
+        set_lifecycle_flag(RustFFI::DocumentLifecycleFlag::IsCompletelyLoaded);
 
         // NB: The requests of this document no longer use the cache mode of its navigation, and neither do the
         //     navigations of its child navigables, which a process that hosts one reads from its container's state.
@@ -5210,29 +5188,6 @@ void Document::unregister_document_observer(Badge<DocumentObserver>, DocumentObs
     VERIFY(was_removed);
 }
 
-void Document::increment_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>)
-{
-    ++m_number_of_things_delaying_the_load_event;
-    set_rendering_pending(*this, RenderingPendingReason::LoadEventDelayers, m_number_of_things_delaying_the_load_event);
-    page().client().page_did_update_resource_count(m_number_of_things_delaying_the_load_event);
-
-    // A newly added load-event delayer can make this document's container wait again, including when that container
-    // lives in another process. Publish the new state immediately, and wake any same-process ancestor parser checks.
-    if (auto navigable = this->navigable())
-        navigable->report_state_to_remote_container();
-    schedule_html_parser_end_check();
-}
-
-void Document::decrement_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>)
-{
-    VERIFY(m_number_of_things_delaying_the_load_event);
-    --m_number_of_things_delaying_the_load_event;
-    set_rendering_pending(*this, RenderingPendingReason::LoadEventDelayers, m_number_of_things_delaying_the_load_event);
-    page().client().page_did_update_resource_count(m_number_of_things_delaying_the_load_event);
-
-    schedule_html_parser_end_check();
-}
-
 void Document::increment_number_of_pending_style_sheet_requests(Badge<DocumentLoadEventDelayer>)
 {
     ++m_number_of_pending_style_sheet_requests;
@@ -5258,8 +5213,8 @@ void Document::schedule_html_parser_end_check()
         parser->schedule_resume_check();
 
     // NB: Whatever unblocked this document's load event may also have been the last thing delaying the load event of
-    //     an ancestor document, since NavigableContainer::currently_delays_the_load_event() considers everything that
-    //     delays the load event of a container's active document. Wake ancestor parser end states so they notice.
+    //     an ancestor document, since a container delays it while anything delays the load event of its active
+    //     document. Wake ancestor parser end states so they notice.
     //     This implements the re-evaluation implied by "the end" step 8, which spins the event loop until there is
     //     nothing that delays the load event in the ancestor's document. Repeated wake-ups within one event loop
     //     turn coalesce into a single deferred progress check in Rust/src/html/the_end.rs.
@@ -5330,20 +5285,7 @@ void Document::did_change_whether_it_delays_its_container()
 
 bool Document::anything_is_delaying_the_load_event() const
 {
-    if (m_number_of_things_delaying_the_load_event > 0)
-        return true;
-
-    // NB: The containers of a remote navigable's descendants live in its process.
-    for (auto container : HTML::NavigableContainer::all_instances()) {
-        if (&container->document() != this || !container->is_connected() || !container->content_navigable())
-            continue;
-        if (container->currently_delays_the_load_event())
-            return true;
-    }
-
-    // FIXME: Track down anything else that is supposed to delay the load event.
-
-    return false;
+    return RustFFI::rust_dom_document_anything_is_delaying_the_load_event(this);
 }
 
 void Document::set_page_showing(bool page_showing)
@@ -5477,28 +5419,11 @@ WebIDL::ExceptionOr<void> Document::set_domain(Utf16View domain)
     if (!is_a_registrable_domain_suffix_of_or_is_equal_to(domain, effective_domain.value()))
         return WebIDL::SecurityError::create("Document.domain setter called for an invalid domain"_utf16);
 
-    // 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
-    if (as<HTML::WindowEnvironmentSettingsObject>(relevant_settings_object()).agent_cluster_is_origin_keyed())
-        return {};
+    // FIXME: 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
 
-    // 7. Set this's origin's domain to the result of parsing the given value.
-    auto parsed_domain = URL::Parser::parse_host(domain);
-    VERIFY(parsed_domain.has_value());
-    // NB: The spec shares an origin between the documents that inherit it, and each copy of it here keeps its identity.
-    //     Every active document of this process whose origin is this one's gets the domain. A document that is no
-    //     longer active, such as that of a removed iframe, keeps the domain it had.
-    auto const identity = m_origin.identity();
-    GC::RootVector<GC::Ref<Document>> documents_sharing_origin { *this };
-    for (auto& navigable : HTML::all_local_navigables()) {
-        auto document = navigable.active_document();
-        if (document && document.ptr() != this && !document->origin().is_opaque() && document->origin().identity() == identity)
-            documents_sharing_origin.append(*document);
-    }
-    for (auto& document : documents_sharing_origin)
-        document->set_origin(document->origin().with_domain(parsed_domain.value()));
-    // NB: The UI process compares origins by their domain in steps of navigation it runs. It gives the domain to the
-    //     documents there that share the origin.
-    page().client().page_did_set_document_domain(id(), parsed_domain.value());
+    // FIXME: 7. Set this's origin's domain to the result of parsing the given value.
+
+    dbgln("(STUBBED) Document::set_domain(domain='{}')", domain);
     return {};
 }
 
@@ -5728,14 +5653,15 @@ void Document::destroy()
     WebExtensions::document_stopped_being_active(*this);
 
     page().active_media_session_tracker().document_became_inactive(*this);
-    page().cancel_web_authentication_requests_of_document(id());
+    page().client().page_did_cancel_web_authentication_requests_of_document(id());
 
     // FIXME: 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
 
     // NB: Every way a page goes away ends up here: navigating, closing its tab, and discarding it. When the process
-    //     lives on, nothing else would tell the heap that the page has just become garbage. Frames are left out, since
-    //     they can come and go far more often than the cost of a collection is worth.
-    auto page_becomes_garbage = navigable() && navigable()->is_top_level_traversable() && !is_initial_about_blank();
+    //     lives on, nothing else would tell the heap that the page has just become garbage. Frames can come and go
+    //     frequently, so let the heap reclaim their old cells at the next collection without scheduling one.
+    auto document_becomes_garbage = navigable() && !is_initial_about_blank();
+    auto page_becomes_garbage = document_becomes_garbage && navigable()->is_top_level_traversable();
 
     // 2. Abort document.
     abort();
@@ -5792,7 +5718,7 @@ void Document::destroy()
     HTML::Parser::rust_html_the_end_cancel(*this);
 
     // AD-HOC: Mark this document as destroyed so we can remove tasks from the queue that will never be able to run.
-    m_has_been_destroyed = true;
+    set_lifecycle_flag(RustFFI::DocumentLifecycleFlag::HasBeenDestroyed);
     rendering_pending_document_changed(*this);
     rendering_pending_document_changed(*this);
     if (m_resize_observers)
@@ -5834,6 +5760,8 @@ void Document::destroy()
 
     if (page_becomes_garbage)
         heap().did_abandon_object_graph();
+    else if (document_becomes_garbage)
+        heap().did_abandon_subgraph(*this);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-document-unsalvageable
@@ -6960,7 +6888,7 @@ void Document::run_the_update_intersection_observations_steps(HighResolutionTime
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#start-intersection-observing-a-lazy-loading-element
 void Document::start_intersection_observing_a_lazy_loading_element(Element& element)
 {
-    VERIFY(element.is_lazy_loading());
+    VERIFY(is<HTML::HTMLImageElement>(element) || element.is_html_iframe_element());
 
     // 1. Let doc be element's node document.
     VERIFY(&element.document() == this);
@@ -6991,6 +6919,16 @@ void Document::stop_intersection_observing_a_lazy_loading_element(Element& eleme
     m_lazy_load_intersection_observer->unobserve(element);
 }
 
+void RustFFI::web_dom_document_start_intersection_observing_a_lazy_loading_element(Node* document, Node* element)
+{
+    as<Document>(*document).start_intersection_observing_a_lazy_loading_element(as<Element>(*element));
+}
+
+void RustFFI::web_dom_document_stop_intersection_observing_a_lazy_loading_element(Node* document, Node* element)
+{
+    as<Document>(*document).stop_intersection_observing_a_lazy_loading_element(as<Element>(*element));
+}
+
 void Document::start_observing_video_viewport_intersection(HTML::HTMLVideoElement& video)
 {
     VERIFY(&video.document() == this);
@@ -7016,42 +6954,6 @@ bool Document::video_intersects_viewport(HTML::HTMLVideoElement const& video) co
     return m_video_viewport_intersection_observer->target_is_intersecting(const_cast<HTML::HTMLVideoElement&>(video));
 }
 
-// NB: The steps for each entry of the callback of the lazy load intersection observer, which
-//     IntersectionObserver/IntersectionObserver.cpp iterates over.
-void Document::process_lazy_load_intersection_observer_entry(Element& target, bool is_intersecting)
-{
-    // NB: libweb_rust keeps the lazy load resumption steps of an iframe element, and runs the steps below for it.
-    if (target.is_html_iframe_element()) {
-        if (is_intersecting)
-            RustFFI::rust_html_iframe_element_resume_lazy_loading(&target);
-        return;
-    }
-
-    // 1. Let resumptionSteps be null.
-    GC::Ptr<GC::Function<void()>> resumption_steps;
-
-    // 2. If entry.isIntersecting is true, then set resumptionSteps to
-    // entry.target's lazy load resumption steps.
-    if (is_intersecting) {
-        // 5. Set entry.target's lazy load resumption steps to null.
-        VERIFY(target.is_lazy_loading());
-        resumption_steps = target.take_lazy_load_resumption_steps({});
-    }
-
-    // 3. If resumptionSteps is null, then continue.
-    if (!resumption_steps)
-        return;
-
-    // 4. Stop intersection-observing a lazy loading element for entry.target.
-    stop_intersection_observing_a_lazy_loading_element(target);
-
-    // 5. Set entry.target's lazy load resumption steps to null.
-    target.take_lazy_load_resumption_steps({});
-
-    // 6. Invoke resumptionSteps.
-    resumption_steps->function()();
-}
-
 // https://html.spec.whatwg.org/multipage/semantics.html#shared-declarative-refresh-steps
 void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::HTMLMetaElement const> meta_element)
 {
@@ -7061,7 +6963,7 @@ void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::H
 
     // AD-HOC: A destroyed document never refreshes. A script that holds on to it can still insert a meta element into
     //         it, and nothing would stop a timer started now until the document is collected.
-    if (m_has_been_destroyed)
+    if (has_been_destroyed())
         return;
 
     // NB: Steps 2 to 11.1, up to the parsing of urlString, run in Rust/src/html/microsyntaxes.rs.
@@ -7113,6 +7015,15 @@ void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::H
             if (!navigable || navigable->has_been_destroyed())
                 return;
 
+            // INTEROP: Other engines reload the document where the refresh is to its own URL. A reload of a document that a
+            //          POST request fetched would send that request again, so such a document navigates instead.
+            auto active_entry = navigable->active_session_history_entry();
+            auto fetched_by_post = active_entry && active_entry->document_state()->resource().template has<HTML::POSTResource>();
+            if (url_record == document->url() && !fetched_by_post) {
+                navigable->reload();
+                return;
+            }
+
             MUST(navigable->navigate({ .url = url_record, .source_document = document, .history_handling = HTML::NavigationHistoryBehavior::Replace }));
         }));
     });
@@ -7129,7 +7040,7 @@ void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::H
     // NOTE: This is only done if completely loaded time has a value because shared_declarative_refresh_steps is called
     // by HTMLMetaElement::inserted and if the document hasn't finished loading when the meta element was inserted,
     // then the document completely finishing loading will _always_ come after inserting the meta element.
-    if (meta_element && m_completely_loaded_time.has_value()) {
+    if (meta_element && is_completely_loaded()) {
         m_active_refresh_timer->start();
     }
 }
@@ -7516,7 +7427,7 @@ struct CompositorAnimationUpdatePass {
     Layout::RustFFI::FfiViewportMapping viewport_mapping {};
     GC::RootVector<Animations::AnimationRef> animations;
     // The target the keyframes of the compositor animation being built resolve their values against.
-    Optional<AbstractElement> keyframe_target;
+    Optional<Animations::RustFFI::FfiCompositorTarget> keyframe_target;
 
     static CompositorAnimationUpdatePass& of(void* context) { return *static_cast<CompositorAnimationUpdatePass*>(context); }
 
@@ -7596,59 +7507,36 @@ struct CompositorAnimationUpdatePass {
     }
 };
 
-static RefPtr<CSS::StyleValue const> resolved_compositor_animation_style_value(Layout::BegunRead const& read, CSS::PropertyID property_id, CSS::StyleValueFFI::StyleValueData const* value, AbstractElement target)
-{
-    HTML::note_rendering_trace_event("compositor keyframe values resolved"sv);
-    auto style_value = CSS::StyleValue::adopt_rust_style_value_data(CSS::StyleValueFFI::rust_style_value_retain(value));
-    if (style_value->is_unresolved()) {
-        // The engine substitutes the value as a sample on the main thread would, against the custom properties the
-        // element holds and inherits.
-        auto custom_property_data = target.custom_property_data();
-        auto inheritance_parent = target.element_to_inherit_style_from();
-        auto inheritance_custom_property_data = inheritance_parent.has_value() ? inheritance_parent->custom_property_data() : nullptr;
-        auto const* substituted = CSS::StyleValueFFI::rust_substitute_compositor_keyframe_value(
-            target.document().style_computer().style_engine().host(),
-            &read, target.element().style_node_id().value(),
-            CSS::pseudo_element_to_ffi(target.pseudo_element()),
-            custom_property_data ? custom_property_data->rust_store() : nullptr,
-            inheritance_custom_property_data ? inheritance_custom_property_data->rust_store() : nullptr,
-            to_underlying(property_id),
-            value);
-        if (!substituted)
-            return nullptr;
-        style_value = CSS::StyleValue::adopt_rust_style_value_data(substituted);
-    }
-    if (style_value->is_guaranteed_invalid() || style_value->is_unresolved() || style_value->is_pending_substitution())
-        return nullptr;
-    // Absolutizing against the target's used color-scheme collapses light-dark() as computing the value would, so
-    // the color the builder resolves needs no length context.
-    auto const* inherited_ui_values = target.style_group<CSS::ComputedValues::InheritedUIValues>();
-    CSS::ComputationContext computation_context {
-        .length_resolution_context = CSS::Length::ResolutionContext::for_element(target),
-        .abstract_element = target,
-        .color_scheme = inherited_ui_values ? inherited_ui_values->color_scheme_value() : Optional<CSS::PreferredColorScheme> {},
-    };
-    return style_value->absolutized(computation_context);
-}
-
 void const* CompositorAnimationUpdatePass::resolved_keyframe_value(void* context, u16 property_id, void const* declared_value)
 {
     auto& pass = of(context);
-    auto target = *pass.keyframe_target;
-    auto property = static_cast<CSS::PropertyID>(property_id);
-    RefPtr<CSS::StyleValue const> style_value;
+    auto target = target_of(*pass.keyframe_target);
     if (!declared_value) {
         // NB: Synthesized endpoints use the underlying style, just as main-thread keyframe sampling does.
         auto computed_style = target.computed_style();
         if (!computed_style)
             return nullptr;
-        style_value = computed_style->computed_style_value(property, CSS::ComputedValues::WithAnimationsApplied::No);
-    } else {
-        style_value = resolved_compositor_animation_style_value(pass.read, property, static_cast<CSS::StyleValueFFI::StyleValueData const*>(declared_value), target);
+        auto style_value = computed_style->computed_style_value(static_cast<CSS::PropertyID>(property_id), CSS::ComputedValues::WithAnimationsApplied::No);
+        if (!style_value)
+            return nullptr;
+        return CSS::StyleValueFFI::rust_style_value_retain(style_value->rust_style_value_data());
     }
-    if (!style_value)
-        return nullptr;
-    return CSS::StyleValueFFI::rust_style_value_retain(style_value->rust_style_value_data());
+
+    HTML::note_rendering_trace_event("compositor keyframe values resolved"sv);
+    auto custom_property_data = target.custom_property_data();
+    auto inheritance_parent = target.element_to_inherit_style_from();
+    auto inheritance_custom_property_data = inheritance_parent.has_value() ? inheritance_parent->custom_property_data() : nullptr;
+    auto document_base_url = target.document().serialized_base_url().bytes();
+    return Animations::RustFFI::animations_resolve_compositor_keyframe_value(
+        target.document().style_computer().style_engine().host(),
+        &pass.read,
+        &*pass.keyframe_target,
+        custom_property_data ? custom_property_data->rust_store() : nullptr,
+        inheritance_custom_property_data ? inheritance_custom_property_data->rust_store() : nullptr,
+        document_base_url.data(),
+        document_base_url.size(),
+        property_id,
+        declared_value);
 }
 
 bool CompositorAnimationUpdatePass::prepare_compositor_animation(void* context, Animations::RustFFI::FfiCompositorAnimationPreparation const* preparation, void* request_pointer, void* keyframe_host)
@@ -7682,7 +7570,7 @@ bool CompositorAnimationUpdatePass::prepare_compositor_animation(void* context, 
         request.reference_box_height = reference_box_size.height().to_float();
     }
     request.device_pixels_per_css_pixel = static_cast<float>(target.document().page().client().device_pixels_per_css_pixel());
-    pass.keyframe_target = target;
+    pass.keyframe_target = preparation->target;
     *static_cast<Layout::RustFFI::FfiCompositorAnimationHost*>(keyframe_host) = {
         .context = &pass,
         .resolved_keyframe_value = resolved_keyframe_value,
@@ -9326,7 +9214,7 @@ Optional<Painting::ElementSnapshot> Document::snapshot_element(Element& element,
     (void)Layout::RustFFI::render_state_visual_context_tree_structural_epoch(layout_node_arena().host(), read);
 
     element.for_each_shadow_including_inclusive_descendant([](Node& node) {
-        if (auto* canvas = as_if<HTML::HTMLCanvasElement>(node); canvas && canvas->canvas_rendering_context_2d())
+        if (auto* canvas = as_if<HTML::HTMLCanvasElement>(node); canvas && canvas->context_mode() == HTML::HTMLCanvasElement::ContextMode::TwoD)
             canvas->prepare_for_compositing();
         return TraversalDecision::Continue;
     });
@@ -9370,16 +9258,6 @@ Optional<CSS::CustomPropertyRegistration const&> Document::get_registered_custom
 
     // Otherwise there is no registration, and the custom property is not a registered custom property.
     return {};
-}
-
-void Document::for_each_registered_custom_property(Function<void(CSS::CustomPropertyRegistration const&)> const& callback) const
-{
-    for (auto const& [name, registration] : m_registered_property_set)
-        callback(registration);
-    for (auto const& [name, registration] : m_cached_registered_properties_from_css_property_rules) {
-        if (!m_registered_property_set.contains(name))
-            callback(registration);
-    }
 }
 
 void Document::did_change_custom_property_registrations()
@@ -9437,6 +9315,7 @@ void Document::sync_custom_property_registrations_to_rust()
             .has_initial_value = initial_value.has_value(),
             .initial_value = initial_value.has_value() ? ffi_utf16_view(*initial_value) : CSS::ComputedValuesFFI::FfiUtf16View {},
             .computed_initial_value = computed_initial_values.last()->rust_style_value_data(),
+            .specified_initial_value = registration->initial_value ? registration->initial_value->rust_style_value_data() : nullptr,
         });
     }
     auto const& document_url = serialized_url();
@@ -9708,78 +9587,6 @@ void Document::remove_pending_css_import_rule(Badge<CSS::StyleSheetImport>, Nonn
         set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
         page().client().request_frame_for(*this);
     }
-}
-
-static bool contains_named_namespace(CSS::SelectorList const& selectors)
-{
-    return selectors.contains([](auto const& selector) { return selector->contains_named_namespace(); });
-}
-
-RefPtr<SelectorQuery const> Document::selector_query_for(Utf16String const& selector_text) const
-{
-    static constexpr size_t MAX_SELECTOR_QUERY_CACHE_SIZE = 512;
-
-    auto mark_used = [](SelectorQuery const* query) {
-        if (query)
-            query->mark_used();
-    };
-
-    // NB: A script that builds the same selector text again for each call asks with a string that has no hash yet,
-    //     which this answers without hashing it.
-    if (m_last_selector_query_text && selector_text == *m_last_selector_query_text) {
-        mark_used(m_last_selector_query);
-        return m_last_selector_query;
-    }
-
-    // NB: A string remembers its hash, so a script asking with the same string again does not hash its text again.
-    if (auto it = m_selector_query_cache.find(selector_text); it != m_selector_query_cache.end()) {
-        m_last_selector_query_text = &it->key;
-        m_last_selector_query = it->value;
-        mark_used(it->value);
-        return it->value;
-    }
-
-    // NB: The cache changes below, which moves its entries.
-    m_last_selector_query_text = nullptr;
-    m_last_selector_query = nullptr;
-
-    auto maybe_selectors = parse_selector(CSS::Parser::ParsingParams { *this }, selector_text);
-
-    // "Note: Support for namespaces within selectors is not planned and will not be added."
-    if (maybe_selectors.has_value() && contains_named_namespace(maybe_selectors.value()))
-        maybe_selectors.clear();
-
-    RefPtr<SelectorQuery const> query;
-    if (maybe_selectors.has_value())
-        query = SelectorQuery::create(maybe_selectors.release_value());
-
-    // Evict the oldest query not used since the cache last came to it, sending the used ones it passes to the back. A
-    // page cycling through a working set of selectors that fits the cache then stops missing, instead of evicting
-    // members of that set over and over. A selector that did not parse has no query to recompile and gets no second
-    // turn. A query goes around once per use at most, so a miss costs a constant amount of work on average.
-    if (m_selector_query_cache.size() >= MAX_SELECTOR_QUERY_CACHE_SIZE) {
-        while (true) {
-            auto oldest = m_selector_query_cache.begin();
-            if (!oldest->value || !oldest->value->take_used_mark()) {
-                m_selector_query_cache.remove(oldest);
-                break;
-            }
-            auto text = oldest->key;
-            auto used_query = oldest->value;
-            m_selector_query_cache.remove(oldest);
-            m_selector_query_cache.set(move(text), move(used_query));
-        }
-    }
-
-    m_selector_query_cache.set(selector_text, query);
-    return query;
-}
-
-QuerySelectorResultCache& Document::query_selector_result_cache()
-{
-    if (!m_query_selector_result_cache)
-        m_query_selector_result_cache = heap().allocate<QuerySelectorResultCache>();
-    return *m_query_selector_result_cache;
 }
 
 bool Document::tree_references_element_from_aria(Node const& root, Element const& element) const

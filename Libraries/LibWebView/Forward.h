@@ -9,10 +9,13 @@
 #include <AK/DistinctNumeric.h>
 #include <AK/Platform.h>
 #include <AK/Traits.h>
+#include <LibIPC/Forward.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebView/Export.h>
 
 namespace WebView {
+
+using ExtensionAPIReply = IPC::Reply<Optional<String>, Optional<String>>;
 
 class Application;
 class ApplyHistoryStep;
@@ -41,6 +44,7 @@ class CompositorClient;
 class CompositorPresentationClient;
 class CookieJar;
 class DefaultBrowser;
+class DisplayCaptureManager;
 class DownloadStore;
 class Extension;
 class ExtensionBackgroundPage;
@@ -53,8 +57,6 @@ class ExternalURLHandler;
 class FaviconStore;
 class FetchController;
 class FileSystemStore;
-class FontService;
-class FontServiceHost;
 class HelperOutputRelay;
 class HistoryStore;
 class HSTSStore;
@@ -78,6 +80,7 @@ class ProcessManager;
 class RequestServerInstance;
 class RequestServerManager;
 class RequestServerSiteBindings;
+class ScreenCaptureServerControlClient;
 class ServiceWorkerCacheStore;
 class ServiceWorkerRegistry;
 class ServiceWorkerStore;
@@ -108,6 +111,7 @@ struct NavigationParams;
 struct NavigationPopulationResult;
 struct ChangingNavigable;
 struct CookieStorageKey;
+struct DisplayCaptureChoice;
 struct HistoryEntry;
 struct HistoryOperation;
 struct SearchEngine;

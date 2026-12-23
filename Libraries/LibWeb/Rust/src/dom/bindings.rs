@@ -70,6 +70,9 @@ pub use super::document::ImportNodeError;
 use super::element;
 pub use super::element::CustomElementState;
 use super::element_factory::create_element_in_html_namespace;
+use super::element_factory::with_qualified_name;
+pub use super::element_interface::valid_local_names_for_given_html_element_interface;
+use super::element_objects::create_element_of_class;
 pub use super::event::EventCell;
 use super::event::EventCore;
 use super::event::EventRef;
@@ -122,6 +125,7 @@ use super::node_ref::NodeRef;
 pub use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert as pre_insert_nodes;
 use super::prefix::CUSTOM_ELEMENT_STATE_CUSTOM;
+use super::prefix::CUSTOM_ELEMENT_STATE_UNDEFINED;
 use super::prefix::ElementPrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::WrappablePrefix;
@@ -169,8 +173,11 @@ use super::remove::pre_remove as remove_pre_remove;
 use super::remove::remove;
 use super::replace::replace;
 use super::replace::replace_all_collecting;
+pub use super::rooted_nodes::RootedNodes;
 use super::rooted_nodes::with_rooted_node_list;
 use super::rooted_nodes::with_rooted_nodes;
+use super::selector_query;
+pub use super::selector_query::InvalidSelectors;
 use super::slots;
 use super::slots::SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS;
 use super::slots::SHADOW_ROOT_CLONABLE;
@@ -190,6 +197,7 @@ use crate::html::attr_associated;
 pub use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::autocomplete as html_autocomplete;
 use crate::html::button;
+pub use crate::html::canvas::{CanvasContextMode, CanvasPresentation};
 pub use crate::html::close_watcher::CloseWatcherException;
 pub use crate::html::close_watcher::CloseWatcherId;
 pub use crate::html::close_watcher::CloseWatcherScriptOps;
@@ -245,7 +253,7 @@ pub use crate::html::key_input::produces_keypress;
 use crate::html::label;
 use crate::html::legend;
 use crate::html::marquee;
-pub use crate::html::media::MediaException;
+pub use crate::html::media::{HAVE_ENOUGH_DATA, MediaException};
 use crate::html::named_properties;
 use crate::html::option;
 pub use crate::html::option::OptionMember;
@@ -1929,6 +1937,12 @@ impl DocumentParser {
         self.parser().run_and_record_source();
     }
 
+    pub fn run_and_record_inserted_source(self, source: &ak::Utf16String) {
+        let parser = self.parser();
+        parser::set_document_source(parser.document(), source);
+        parser.run_until_completion(false);
+    }
+
     /// The cell of the parser.
     pub fn as_ptr(self) -> *mut c_void {
         self.0.as_ptr().cast()
@@ -2067,6 +2081,19 @@ pub fn document_throw_on_dynamic_markup_insertion_counter(cx: impl OnMainThread,
     node(cx, this)
         .document_core()
         .throw_on_dynamic_markup_insertion_counter()
+}
+
+pub fn document_has_parser_end_state(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().parser_end_state().get().is_some()
+}
+
+pub fn document_parser_body_is_exhausted(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    // SAFETY: The parser is not used once something else can be associated with the document.
+    unsafe { document_parser(cx, this) }.is_some_and(|parser| parser.parser().streaming_body_is_exhausted())
+}
+
+pub fn document_had_user_edits(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().had_user_edits()
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
@@ -3539,7 +3566,7 @@ pub unsafe fn clone_node<'a>(
 
     // 2. Return the result of cloning a node given this with subtree set to subtree.
     // NB: Cloning a node without a document clones it into node's node document, with a null parent and a null
-    //     fallbackRegistry. The list holds the nodes whose children it clones, and their copies.
+    //     fallbackRegistry. Deeper walks use the list to root suspended parents and their copies.
     let mut cloning = Cloning {
         exception,
         fallback_registry: RawCustomElementRegistry::null(),
@@ -3627,10 +3654,74 @@ pub fn element_directionality_is_rtl(cx: impl OnMainThread, this: &NodeCell) -> 
     crate::html::directionality::directionality(&mut main_thread, element) == crate::dom::hooks::DIRECTIONALITY_RTL
 }
 
+/// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-width
+pub fn canvas_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::canvas::width(&main_thread, canvas)
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-height
+pub fn canvas_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::canvas::height(&main_thread, canvas)
+}
+
+/// The canvas context mode of the canvas element, and the cell of its context, if it has one.
+pub fn canvas_context(cx: impl OnMainThread, this: &NodeCell) -> (CanvasContextMode, Option<NonNull<c_void>>) {
+    crate::html::canvas::context(node(cx, this))
+}
+
+/// What the canvas element keeps about its canvas in the Compositor.
+pub fn canvas_presentation(cx: impl OnMainThread, this: &NodeCell) -> &CanvasPresentation {
+    let (mut main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::canvas::presentation(&mut main_thread, canvas)
+}
+
+/// Sets the canvas context mode of the canvas element, whose mode is none, and binds the context of that mode to it.
+pub fn set_canvas_context(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    mode: CanvasContextMode,
+    context: Option<NonNull<c_void>>,
+) {
+    let (mut main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::canvas::set_context(&mut main_thread, canvas, mode, context);
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
+pub fn image_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (mut main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::width(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
+pub fn image_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (mut main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::height(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalwidth
+pub fn image_natural_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::natural_width(&main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalheight
+pub fn image_natural_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::natural_height(&main_thread, img)
+}
+
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
 pub fn image_complete(cx: impl OnMainThread, this: &NodeCell) -> bool {
     let (mut main_thread, img) = main_thread_and_node(cx, this);
     crate::html::image::complete(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
+pub fn image_current_src(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
+    let (_, img) = main_thread_and_node(cx, this);
+    crate::html::image::current_src(img)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
@@ -4271,6 +4362,59 @@ pub unsafe fn get_element_by_id<'a>(
     get_an_element_by_id(node, element_id.as_units()).map(|element| cell_of(this, element))
 }
 
+/// https://dom.spec.whatwg.org/#dom-parentnode-queryselector
+///
+/// # Safety
+///
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
+/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
+pub unsafe fn query_selector<'a>(
+    cx: impl OnMainThread,
+    this: &'a NodeCell,
+    selectors: &ak::Utf16String,
+) -> Result<Option<&'a NodeCell>, InvalidSelectors> {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    // The querySelector(selectors) method steps are to return the first result of running scope-match a selectors
+    // string selectors against this, if the result is not an empty list; otherwise null.
+    let element = selector_query::query_selector(&mut main_thread, node, selectors)?;
+    Ok(element.map(|element| cell_of(this, element)))
+}
+
+/// Runs `steps` with the elements that querySelectorAll() returns the static result of, which stay alive for the call.
+/// https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall
+pub fn with_query_selector_all<R>(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    selectors: &ak::Utf16String,
+    steps: impl FnOnce(&RootedNodes<'_>) -> R,
+) -> Result<R, InvalidSelectors> {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    // The querySelectorAll(selectors) method steps are to return the static result of running scope-match a selectors
+    // string selectors against this.
+    selector_query::with_query_selector_all(&mut main_thread, node, selectors, steps)
+}
+
+/// https://dom.spec.whatwg.org/#dom-element-matches
+pub fn matches(cx: impl OnMainThread, this: &NodeCell, selectors: &ak::Utf16String) -> Result<bool, InvalidSelectors> {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    selector_query::matches(&mut main_thread, element, selectors)
+}
+
+/// https://dom.spec.whatwg.org/#dom-element-closest
+///
+/// # Safety
+///
+/// As for [`query_selector`].
+pub unsafe fn closest<'a>(
+    cx: impl OnMainThread,
+    this: &'a NodeCell,
+    selectors: &ak::Utf16String,
+) -> Result<Option<&'a NodeCell>, InvalidSelectors> {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    let found = selector_query::closest(&mut main_thread, element, selectors)?;
+    Ok(found.map(|element| cell_of(this, element)))
+}
+
 /// https://dom.spec.whatwg.org/#dom-document-doctype
 ///
 /// # Safety
@@ -4782,6 +4926,40 @@ pub unsafe fn finish_html_element_constructor(
     );
 }
 
+/// Steps 9.1 to 9.5 of https://html.spec.whatwg.org/multipage/dom.html#html-element-constructors, for an element of the
+/// class `class_id`.
+///
+/// # Safety
+///
+/// `document` must be a live document. The returned element is only guaranteed to stay alive until the caller next
+/// calls into C++, which any entry point that takes a call context may do, so the caller must root it, as wrapping it
+/// does, before then.
+pub unsafe fn create_element_for_html_constructor<'a>(
+    cx: impl OnMainThread,
+    document: &'a NodeCell,
+    class_id: NodeClassId,
+    local_name: &ak::Utf16FlyString,
+) -> &'a NodeCell {
+    let (mut main_thread, document_node) = main_thread_and_node(cx, document);
+    let element = with_qualified_name(
+        &mut main_thread,
+        local_name,
+        None,
+        Some(&crate::namespace::HTML),
+        |main_thread, name| {
+            create_element_of_class(
+                main_thread,
+                document_node,
+                class_id,
+                name,
+                0,
+                CUSTOM_ELEMENT_STATE_UNDEFINED,
+            )
+        },
+    );
+    cell_of(document, element)
+}
+
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#upgrade-particular-elements-within-a-document
 ///
 /// # Safety
@@ -5090,6 +5268,19 @@ pub unsafe fn shadow_root(cx: impl OnMainThread, this: &NodeCell) -> Option<&Nod
     Some(cell_of(this, element.shadow_root()?))
 }
 
+pub fn ensure_input_shadow_tree(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    if element.class_id() == NodeClassId::HTMLInputElement {
+        crate::html::input_shadow_tree::create_shadow_tree_if_needed(&mut main_thread, element);
+    }
+}
+
+/// https://w3c.github.io/webdriver/#dfn-clear-algorithm
+pub fn run_clear_algorithm(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::form_controls::run_clear_algorithm(&mut main_thread, element);
+}
+
 /// https://dom.spec.whatwg.org/#dom-shadowroot-mode
 ///
 /// Answers whether the mode is "closed", rather than "open".
@@ -5242,6 +5433,19 @@ pub fn form_element_elements(cx: impl OnMainThread, this: &NodeCell) -> NonNull<
 pub fn form_element_length(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     let (mut main_thread, form) = main_thread_and_node(cx, this);
     form::length(&mut main_thread, form)
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-item
+///
+/// # Safety
+///
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
+/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
+#[inline(always)]
+pub unsafe fn form_element_item(cx: impl OnMainThread, this: &NodeCell, index: u32) -> Option<&NodeCell> {
+    let (mut main_thread, form) = main_thread_and_node(cx, this);
+    let element = form::item(&mut main_thread, form, index)?;
+    Some(cell_of(this, element))
 }
 
 /// What the named property of a form element is.
@@ -5516,6 +5720,7 @@ pub enum MediaFlag {
     Ended,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
     Muted,
+    IsPlayingAudio,
 }
 
 /// Whether the flag `flag` of `this`, a media element, is set.
@@ -5530,9 +5735,25 @@ pub unsafe fn media_flag(this: &NodeCell, flag: MediaFlag) -> bool {
         MediaFlag::Paused => crate::html::media::MEDIA_PAUSED,
         MediaFlag::Ended => crate::html::media::MEDIA_ENDED,
         MediaFlag::Muted => crate::html::media::MEDIA_MUTED,
+        MediaFlag::IsPlayingAudio => crate::html::media::MEDIA_IS_PLAYING_AUDIO,
     };
     // SAFETY: Guaranteed by the caller.
     unsafe { media_core_of(this) }.has(flag)
+}
+
+pub fn set_media_ready_state(cx: impl OnMainThread, this: &NodeCell, ready_state: u8) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_ready_state(&mut main_thread, element, ready_state);
+}
+
+pub fn set_media_paused(cx: impl OnMainThread, this: &NodeCell, paused: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_paused(&mut main_thread, element, paused);
+}
+
+pub fn set_media_seeking(cx: impl OnMainThread, this: &NodeCell, seeking: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_seeking(&mut main_thread, element, seeking);
 }
 
 /// The numbers of a media element that its duration, defaultPlaybackRate, playbackRate and volume attributes return.
@@ -5546,6 +5767,28 @@ pub enum MediaNumber {
     PlaybackRate,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
     Volume,
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-buffered
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+pub unsafe fn media_buffered_ranges(this: &NodeCell) -> Vec<(f64, f64)> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { crate::html::media::media_element(this) };
+    crate::html::media::buffered_ranges(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-seekable
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+pub unsafe fn media_seekable_range(this: &NodeCell) -> Option<(f64, f64)> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { crate::html::media::media_element(this) };
+    crate::html::media::seekable_range(&mut main_thread, element)
 }
 
 /// The number `number` of `this`, a media element.

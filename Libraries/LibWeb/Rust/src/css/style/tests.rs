@@ -31,9 +31,7 @@ impl StyleEngine {}
 #[test]
 fn native_declaration_publication_reuses_values_and_observes_live_mutation() {
     use super::bridge::{BoundScopeChain, publish_style_rule};
-    use crate::css::declaration_block::{
-        DeclarationBlock, rust_declaration_block_replace, rust_declaration_block_retain,
-    };
+    use crate::css::declaration_block::DeclarationBlock;
     let (mut engine, _) = linear_document();
     let sheet = engine.add_sheet(CascadeOrigin::Author);
     engine.attach_sheet(sheet, TreeScopeID::DOCUMENT);
@@ -46,8 +44,8 @@ fn native_declaration_publication_reuses_values_and_observes_live_mutation() {
         &bound.selectors,
         &BoundScopeChain::default(),
     );
-    let mut first = DeclarationBlock::new(first.rule_at(0).cascade_declarations().unwrap());
-    let retained = unsafe { Box::from_raw(rust_declaration_block_retain(&first)) };
+    let first = DeclarationBlock::new(first.rule_at(0).cascade_declarations().unwrap());
+    let retained = first.clone();
     let second = native_rules("* { color: rgb(20, 24, 28); }")
         .rule_at(0)
         .cascade_declarations()
@@ -63,7 +61,7 @@ fn native_declaration_publication_reuses_values_and_observes_live_mutation() {
     engine.publish_block_declarations(rule, &first.data());
     engine.publish_block_declarations(rule, &second);
     let declared_before_the_mutation = engine.current_declared_properties_of(rule).to_vec();
-    rust_declaration_block_replace(&mut first, &transitions);
+    first.replace(&transitions);
     engine.publish_block_declarations(rule, &retained.data());
     assert!(engine.current_declared_properties_of(rule) != declared_before_the_mutation);
     assert_eq!(crate::css::ffi_stats::CPP_CALLBACK_COUNT.get(), callbacks);
@@ -1590,7 +1588,7 @@ fn a_text_node_holds_its_published_characters_until_its_identity_is_reissued() {
         engine.tree.text_data(text).map(ak::Utf16String::raw_identity),
         Some(data.raw_identity())
     );
-    assert!(engine.tree.text_is_password_input(text));
+    assert!(engine.tree.text_flags(text).is_password_input());
 
     engine.retire_text_style_nodes([text]);
     engine.discard_style_update_outputs();
@@ -1598,7 +1596,7 @@ fn a_text_node_holds_its_published_characters_until_its_identity_is_reissued() {
     engine.allocate_text_style_nodes(&mut reissued);
     assert_eq!(reissued[0], text.raw());
     assert!(engine.tree.text_data(text).is_some_and(ak::Utf16String::is_empty));
-    assert!(!engine.tree.text_is_password_input(text));
+    assert!(!engine.tree.text_flags(text).is_password_input());
 }
 
 #[test]

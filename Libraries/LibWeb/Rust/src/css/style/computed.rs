@@ -347,29 +347,6 @@ impl<'a> ViewLonghands<'a> {
         self.0.effective_color_scheme()
     }
 
-    /// The value of `property` the element's styles read, as [`Self::effective_value`] answers it
-    /// with what `overlay` composes where `with_animations` asks for that, and which source it is.
-    pub(crate) fn effective_value_and_source(
-        self,
-        overlay: Option<&'a crate::css::animated_overlay::AnimatedOverlay>,
-        property: u16,
-        with_animations: bool,
-    ) -> (&'a RetainedStyleValueData, u8) {
-        use crate::css::computed_longhand_table::{
-            EFFECTIVE_LONGHAND_SOURCE_OVERLAY, EFFECTIVE_LONGHAND_SOURCE_SPECIFIED, EFFECTIVE_LONGHAND_SOURCE_TABLE,
-        };
-        if with_animations && let Some(value) = self.overlay_value(overlay, property) {
-            return (value, EFFECTIVE_LONGHAND_SOURCE_OVERLAY);
-        }
-        match self.0.rare().value_facts.value_read_in_place(property) {
-            Some(value) => (value, EFFECTIVE_LONGHAND_SOURCE_SPECIFIED),
-            None => (
-                self.0.longhand(crate::css::computed_values::LonghandID::new(property)),
-                EFFECTIVE_LONGHAND_SOURCE_TABLE,
-            ),
-        }
-    }
-
     /// The value of `property` the element's styles read: what `overlay` composes over these
     /// longhands where it wins, else its recorded `currentcolor`-dependent specified value where
     /// the computation did not evaluate it, else its computed value, as
@@ -1702,13 +1679,32 @@ impl ComputedGroupSets {
         Some(self.final_style_record(row.installed?, row.installed_overlay_slot()))
     }
 
-    /// Look up the element's pseudo-elements once for both the built-in and the named
-    /// highlights. Like pseudo_style_record_of(), count only rows with an installed record.
+    /// Collect the pseudo-element styles needed for box construction in one pass.
+    pub(super) fn layout_pseudo_elements(&self, node: StyleNodeID) -> super::LayoutPseudoElements {
+        use super::publication::pseudo_kind;
+        let mut styles = super::LayoutPseudoElements::default();
+        for row in self.pseudo_rows(node) {
+            if row.installed.is_none() {
+                continue;
+            }
+            if !row.highlight_name.is_none() {
+                styles.highlight = true;
+                continue;
+            }
+            match row.kind {
+                pseudo_kind::BEFORE => styles.before = true,
+                pseudo_kind::AFTER => styles.after = true,
+                pseudo_kind::MARKER => styles.marker = true,
+                pseudo_kind::FIRST_LETTER => styles.first_letter = true,
+                kind if super::pipeline::HIGHLIGHT_KINDS.contains(&kind) => styles.highlight = true,
+                _ => {}
+            }
+        }
+        styles
+    }
+
     pub(super) fn has_highlight_style(&self, node: StyleNodeID) -> bool {
-        self.pseudo_rows(node).iter().any(|row| {
-            row.installed.is_some()
-                && (!row.highlight_name.is_none() || super::pipeline::HIGHLIGHT_KINDS.contains(&row.kind))
-        })
+        self.layout_pseudo_elements(node).highlight
     }
 
     pub(super) fn custom_highlight_records(

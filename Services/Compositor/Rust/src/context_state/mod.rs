@@ -824,6 +824,7 @@ impl ContextState {
             | ContextTimer::SurplusStoreRetirement
             | ContextTimer::HiddenStoreRetirement
             | ContextTimer::HiddenLastStoreRetirement
+            | ContextTimer::HiddenTilePurge
             | ContextTimer::HiddenTileDrop
             | ContextTimer::SpareTileEviction
             | ContextTimer::TileRasterScratchSurfaceRelease => {}
@@ -849,24 +850,6 @@ impl ContextState {
                 frame_time_nanoseconds: frame_time.nanoseconds(),
                 frame_interval_milliseconds,
                 scroll_offsets: self.scroll_offsets(),
-            },
-        );
-    }
-
-    pub fn post_worker_display_tick(&self) {
-        self.host.post_to_render_clock_of_web_content(
-            self.web_content_client_id,
-            render_clock_client::messages::WorkerDisplayTick {
-                context_id: self.context_id,
-            },
-        );
-    }
-
-    pub fn post_worker_display_tick_refused(&self) {
-        self.host.post_to_render_clock_of_web_content(
-            self.web_content_client_id,
-            render_clock_client::messages::WorkerDisplayTickRefused {
-                context_id: self.context_id,
             },
         );
     }
@@ -917,13 +900,13 @@ impl ContextState {
             || self.has_active_scroll_fling()
     }
 
-    pub fn dispatch_key_event_to_web_content(&self, event: &KeyEvent) {
-        assert!(self.page_id.is_some());
+    pub fn did_finish_keyboard_scroll(&self, dispatch_id: u64, accepted: bool, scroll_count: Option<u64>) {
         self.host.post_to_web_content(
             self.web_content_client_id,
-            compositor_web_content_client::messages::KeyEvent {
-                page_id: self.page_id.unwrap(),
-                event: event.clone(),
+            compositor_web_content_client::messages::DidFinishKeyboardScroll {
+                dispatch_id,
+                performed_default_action: accepted && scroll_count.is_none(),
+                user_input_scroll_count_with_nothing_to_scroll: scroll_count,
             },
         );
     }

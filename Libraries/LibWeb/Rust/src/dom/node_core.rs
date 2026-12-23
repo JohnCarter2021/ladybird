@@ -21,6 +21,7 @@ use super::element_tree_positions::ElementTreePositionsField;
 use super::event_target::EventTargetMember;
 use super::id_map::IdMapField;
 use super::node_ref::NodeRef;
+use super::selector_query::SelectorQueryCacheField;
 use super::slots::NodeListField;
 use super::strings::FlyStringField;
 use super::strings::OptionalStringField;
@@ -508,8 +509,8 @@ pub const DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE: u8 = 1 << 5;
 /// before those of the controls inside it. Disconnecting the element leaves the bit set.
 pub const DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT: u8 = 1 << 7;
 
-// The flags of a document's core that concern document.open(), document.write() and the loads of iframes, a bit each in
-// its open flags byte.
+// The flags of a document's core that concern document.open(), document.write(), the loads of iframes and the expect
+// links that may block its rendering, a bit each in its open flags byte.
 /// Whether a nested document.write() went past the limit of nested writes, which suppresses further writes until the
 /// outermost one returns.
 pub const DOCUMENT_OPEN_WRITE_LIMIT_REACHED: u8 = 1 << 0;
@@ -519,6 +520,8 @@ pub const DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS: u8 = 1 << 1;
 pub const DOCUMENT_OPEN_MUTE_IFRAME_LOAD: u8 = 1 << 2;
 /// Whether document.open() aborted the parser that a navigation that loads the document was to create.
 pub const DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED: u8 = 1 << 3;
+/// Whether a link element whose node document is the document has had the expect link type, see html/link.rs.
+pub const DOCUMENT_OPEN_HAS_EXPECT_LINK: u8 = 1 << 4;
 
 // The values of a document's visibility state, which C++ sets, laid out as Bindings::DocumentVisibilityState.
 // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -577,6 +580,15 @@ pub enum DocumentLoadingFlag {
     /// https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
     AllowDeclarativeShadowRoots = 1 << 6,
     XmlParserActive = 1 << 7,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum DocumentLifecycleFlag {
+    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
+    IsCompletelyLoaded = 1 << 0,
+    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+    HasBeenDestroyed = 1 << 1,
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#documentreadystate
@@ -685,6 +697,8 @@ pub struct DocumentCore {
     /// The visibility state of the document, a DOCUMENT_VISIBILITY_STATE_* value.
     /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
     visibility_state: Cell<u8>,
+    /// The DocumentLifecycleFlag bits.
+    lifecycle_flags: Cell<u8>,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
     pragma_set_default_language: OptionalStringField,
     /// The language the Content-Language header of the response the document was created from gave, which C++ sets as
@@ -699,8 +713,13 @@ pub struct DocumentCore {
     /// The Picture-in-Picture element of the document, which C++ sets.
     /// https://w3c.github.io/picture-in-picture/#picture-in-picture-element
     picture_in_picture_element: ElementMember,
+    /// See document_load_event_delayer.rs.
+    number_of_things_delaying_the_load_event: Cell<u32>,
     /// The potentially named elements of the document, in tree order, see html/named_properties.rs.
     potentially_named_elements: NodeListField,
+    /// The selector queries made of the document, and their results, see selector_query.rs.
+    #[gc(untraced = "the cached results hold their nodes weakly")]
+    selector_queries: SelectorQueryCacheField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
@@ -712,9 +731,9 @@ const _: () = assert!(
     core::mem::offset_of!(DocumentCore, registered_observer_appends) == 12
         && core::mem::offset_of!(DocumentCore, live_ranges) == 16
 );
-// NB: The unload counter, the depth of document.write() calls, the open flags and the visibility state take what was
-//     padding.
-const _: () = assert!(size_of::<DocumentCore>() == 280);
+// NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
+//     and the number of things delaying the load event take what was padding.
+const _: () = assert!(size_of::<DocumentCore>() == 288);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -769,13 +788,16 @@ impl DocumentCore {
             document_write_depth: Cell::new(0),
             open_flags: Cell::new(0),
             visibility_state: Cell::new(DOCUMENT_VISIBILITY_STATE_HIDDEN),
+            lifecycle_flags: Cell::new(0),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),
             style_sheet_set_generation: Cell::new(0),
             style_environment_version: Cell::new(0),
             style_scope: StyleScopeField::new(),
             picture_in_picture_element: ElementMember::new(None),
+            number_of_things_delaying_the_load_event: Cell::new(0),
             potentially_named_elements: NodeListField::new(),
+            selector_queries: SelectorQueryCacheField::empty(),
         }
     }
 
@@ -815,6 +837,13 @@ impl DocumentCore {
         unsafe { self.editing.release() };
         self.parser_end_state.set(None);
         self.potentially_named_elements.free();
+        self.selector_queries.release();
+    }
+
+    /// The selector queries made of the document, see selector_query.rs.
+    #[inline(always)]
+    pub(super) fn selector_queries(&self) -> &SelectorQueryCacheField {
+        &self.selector_queries
     }
 
     /// The potentially named elements of the document, see html/named_properties.rs.
@@ -974,6 +1003,16 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn is_hidden(&self) -> bool {
         self.visibility_state.get() == DOCUMENT_VISIBILITY_STATE_HIDDEN
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_lifecycle_flag(&self, flag: DocumentLifecycleFlag) -> bool {
+        self.lifecycle_flags.get() & flag as u8 != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn number_of_things_delaying_the_load_event(&self) -> &Cell<u32> {
+        &self.number_of_things_delaying_the_load_event
     }
 
     /// Whether the DOCUMENT_OPEN_* flag `flag` is set.

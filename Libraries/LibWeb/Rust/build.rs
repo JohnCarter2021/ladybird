@@ -1548,6 +1548,7 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
     let mut keyword_alias_rows = Vec::new();
     let mut keyword_only_rows = Vec::new();
     let mut coordinating_list_rows = Vec::new();
+    let mut list_valued_rows = Vec::new();
     let mut maximum_value_count_rows = Vec::new();
     let mut percentages_resolve_to_rows = Vec::new();
     let mut numeric_range_rows = Vec::new();
@@ -1637,6 +1638,17 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         coordinating_list_rows.push(
             property_field(name, "multiplicity").and_then(|value| value.as_str().map(str::to_string))
                 == Some("coordinating-list".to_string()),
+        );
+        list_valued_rows.push(
+            match property_field(name, "typed-om-multiplicity")
+                .or_else(|| property_field(name, "multiplicity"))
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+            {
+                None | Some("single") => false,
+                Some("list" | "coordinating-list") => true,
+                Some(multiplicity) => return Err(format!("unknown multiplicity '{multiplicity}' for {name}").into()),
+            },
         );
         maximum_value_count_rows.push(
             property_field(name, "max-values")
@@ -1803,6 +1815,11 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         "pub(crate) static PROPERTY_HAS_COORDINATING_LIST_MULTIPLICITY: [bool; {}] = {:?};\n\n",
         coordinating_list_rows.len(),
         coordinating_list_rows
+    ));
+    output.push_str(&format!(
+        "pub(crate) static PROPERTY_IS_LIST_VALUED: [bool; {}] = {:?};\n\n",
+        list_valued_rows.len(),
+        list_valued_rows
     ));
     output.push_str(&format!(
         "pub(crate) static PROPERTY_MAXIMUM_VALUE_COUNTS: [u64; {}] = {:?};\n\n",
@@ -3020,7 +3037,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FFI".to_string(),
     ]);
     css_config.export.include = vec![
-        "CssHashType".to_string(),
         "CssNumberType".to_string(),
         "CssSyntaxToken".to_string(),
         "CssTokenType".to_string(),
@@ -3086,6 +3102,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "DocumentTypeCore".to_string(),
         "DocumentFragmentCore".to_string(),
         "DocumentCore".to_string(),
+        "DocumentLifecycleFlag".to_string(),
         "DocumentLoadingFlag".to_string(),
         "ElementCore".to_string(),
         "AttrCore".to_string(),
@@ -3170,6 +3187,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             "GC::Member<Web::HTML::CustomElementRegistry>",
         ),
         ("HtmlParserMember", "GC::Member<Web::HTML::HTMLParser>"),
+        ("NavigableMember", "GC::Member<Web::HTML::Navigable>"),
         ("EventCell", "Web::DOM::Event"),
         ("EventRef", "GC::Ref<Web::DOM::Event>"),
         ("EventTargetCell", "Web::DOM::EventTarget"),
@@ -3317,6 +3335,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/style/sheet_owners.rs"),
             manifest_dir.join("src/dom/top_layer.rs"),
             manifest_dir.join("src/dom/id_map.rs"),
+            manifest_dir.join("src/dom/selector_query.rs"),
             manifest_dir.join("src/dom/language.rs"),
             manifest_dir.join("src/dom/element_tree_positions.rs"),
             manifest_dir.join("src/dom/adopt.rs"),
@@ -3331,10 +3350,14 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/accessibility_tree.rs"),
             manifest_dir.join("src/html/accessible_name.rs"),
             manifest_dir.join("src/html/named_properties.rs"),
+            manifest_dir.join("src/dom/document_load_event_delayer.rs"),
+            manifest_dir.join("src/html/navigable.rs"),
             manifest_dir.join("src/html/navigable_container.rs"),
             manifest_dir.join("src/html/embed.rs"),
+            manifest_dir.join("src/html/event_loop/task.rs"),
             manifest_dir.join("src/html/object.rs"),
             manifest_dir.join("src/html/iframe.rs"),
+            manifest_dir.join("src/html/lazy_loading_element.rs"),
             manifest_dir.join("src/html/aria_role.rs"),
             manifest_dir.join("src/html/directionality.rs"),
             manifest_dir.join("src/html/tokenized_features.rs"),
@@ -3385,6 +3408,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/option.rs"),
             manifest_dir.join("src/html/options_collection.rs"),
             manifest_dir.join("src/html/popover.rs"),
+            manifest_dir.join("src/html/canvas.rs"),
             manifest_dir.join("src/html/image.rs"),
             manifest_dir.join("src/html/image_provider.rs"),
             manifest_dir.join("src/html/link.rs"),
@@ -3421,59 +3445,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ],
         out_dir,
         Path::new("DOM/RustFFI.h"),
-    );
-
-    // Selector matching header - namespace Web::CSS::SelectorFFI. Generate both sides of this
-    // ABI from the Rust declarations so changes to layouts or signatures cannot drift silently.
-    let mut selector_config = base_config.clone();
-    selector_config.namespaces = Some(vec!["Web".to_string(), "CSS".to_string(), "SelectorFFI".to_string()]);
-    for (rust_name, cxx_name) in [
-        ("FfiStringView", "StringView"),
-        ("FfiParsedPseudoElement", "ParsedPseudoElement"),
-        ("FfiElement", "Element"),
-        ("FfiElementQualifiedName", "ElementQualifiedName"),
-        ("FfiInternedStringList", "InternedStringList"),
-        ("FfiDomStringView", "DomStringView"),
-        ("FfiDomAttribute", "DomAttribute"),
-        ("FfiResolvedNamespaceType", "ResolvedNamespaceType"),
-        ("FfiResolvedNamespace", "ResolvedNamespace"),
-        ("FfiElementAndShadowHost", "ElementAndShadowHost"),
-    ] {
-        selector_config
-            .export
-            .rename
-            .insert(rust_name.to_string(), cxx_name.to_string());
-    }
-    // A selector parses against a namespace context as the value parser header declares it.
-    selector_config.export.rename.insert(
-        "NativeNamespaceContext".to_string(),
-        "Web::CSS::Parser::ValueParserFFI::NativeNamespaceContext".to_string(),
-    );
-    // The DOM's queries take and return nodes as the cells C++ allocates them, and hold them opaque.
-    for (rust_name, cxx_name) in [("NodeCell", "Web::DOM::Node"), ("FfiQueryNode", "const void*")] {
-        selector_config.export.exclude.push(rust_name.to_string());
-        selector_config
-            .export
-            .rename
-            .insert(rust_name.to_string(), cxx_name.to_string());
-    }
-    selector_config
-        .after_includes
-        .get_or_insert_with(String::new)
-        .push_str("\nnamespace Web::CSS::Parser::ValueParserFFI { struct NativeNamespaceContext; }\nnamespace Web::DOM { class Node; }");
-
-    generate_ffi_header(
-        selector_config,
-        &[
-            manifest_dir.join("src/css/selector.rs"),
-            manifest_dir.join("src/css/selector_parser.rs"),
-            manifest_dir.join("src/css/selector_operations.rs"),
-            manifest_dir.join("src/css/selector_serialization.rs"),
-            manifest_dir.join("src/css/dom_selector_matching.rs"),
-            manifest_dir.join("src/css/ffi_support.rs"),
-        ],
-        out_dir,
-        Path::new("SelectorRustFFI.h"),
     );
 
     // Style value header - namespace Web::CSS::StyleValueFFI. The StyleValueData layout is
@@ -3576,6 +3547,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FfiQueryHandle".to_string(),
         "FfiMediaEnvironment".to_string(),
         "MediaFeatureEnvironment".to_string(),
+        "FfiViewportSize".to_string(),
         "FfiSteadyViewport".to_string(),
         "ParseContext".to_string(),
     ];
@@ -3590,15 +3562,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .export
         .exclude
         .push("RandomFunctionIndex".to_string());
-    // A parse context names the lengths it resolves against as the computed values header declares them.
-    value_parser_config.export.rename.insert(
-        "FfiLengthResolutionContext".to_string(),
-        "Web::CSS::ComputedValuesFFI::FfiLengthResolutionContext".to_string(),
-    );
-    value_parser_config
-        .after_includes
-        .get_or_insert_with(String::new)
-        .push_str("\nnamespace Web::CSS::ComputedValuesFFI { struct FfiLengthResolutionContext; }");
     // A counter style's system is read as the style value header declares it.
     value_parser_config.export.rename.insert(
         "StyleValueData".to_string(),
@@ -3638,8 +3601,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/layer_names.rs"),
             manifest_dir.join("src/css/container_conditions.rs"),
             manifest_dir.join("src/css/font_feature_values.rs"),
-            manifest_dir.join("src/css/font_palette_values.rs"),
-            manifest_dir.join("src/css/font_matching.rs"),
             manifest_dir.join("src/css/keyframes.rs"),
             manifest_dir.join("src/css/style_rule.rs"),
             manifest_dir.join("src/css/scope_selectors.rs"),
@@ -3679,10 +3640,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FfiNodeRecordReads".to_string(),
         "FfiStyleSheetResourceContextEntry".to_string(),
         "FfiCustomFunctionEntry".to_string(),
-        // Only the host's font resolver, which the engine reaches by name, takes these.
-        "FfiFontResolutionRequest".to_string(),
-        "FfiResolvedFont".to_string(),
-        "FontResolutionFeatureInput".to_string(),
         // Record demands cross as their raw values, as rustc assumes a narrower parameter arrives zero-extended.
         "FfiRecordDemand".to_string(),
         "FfiPseudoElementRecordDemand".to_string(),
@@ -3735,6 +3692,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("NodeRef", "GC::Ref<Web::DOM::Node>"),
         ("RawNullableNodeRef", "Web::DOM::Node*"),
         ("FlyStringField", "AK::Utf16FlyString"),
+        ("Utf16FlyString", "AK::Utf16FlyString"),
         ("StringField", "AK::Utf16String"),
         ("HostElement", "Web::DOM::Element"),
         ("HostElementPtr", "void*"),
@@ -3810,6 +3768,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/style/bridge/records.rs"),
             manifest_dir.join("src/css/style/identities.rs"),
             manifest_dir.join("src/css/style/engine_calls.rs"),
+            manifest_dir.join("src/css/style/font_computer.rs"),
             manifest_dir.join("src/css/style/dom_inputs.rs"),
             manifest_dir.join("src/css/style/style_nodes.rs"),
             manifest_dir.join("src/css/style/arrivals.rs"),
@@ -3822,17 +3781,19 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/style/reaction_application.rs"),
             manifest_dir.join("src/css/style/pipeline/install.rs"),
             manifest_dir.join("src/css/style/pipeline/main_effects.rs"),
-            manifest_dir.join("src/css/style/pipeline/matched_rules.rs"),
+            manifest_dir.join("src/css/style/applied_rules.rs"),
             manifest_dir.join("src/css/style/rule_cache.rs"),
             manifest_dir.join("src/css/style/rule_writes.rs"),
             manifest_dir.join("src/css/style/non_author_sheets.rs"),
             manifest_dir.join("src/css/style/scope_sheets.rs"),
             manifest_dir.join("src/css/style/sheet_input.rs"),
+            manifest_dir.join("src/css/style/computed_style_read.rs"),
             manifest_dir.join("src/css/style/style_job.rs"),
             manifest_dir.join("src/css/ffi_support.rs"),
             manifest_dir.join("src/css/style/hover_lane.rs"),
             manifest_dir.join("src/css/element_states.rs"),
             manifest_dir.join("src/css/state_invalidation.rs"),
+            manifest_dir.join("src/platform/font_plugin.rs"),
             out_dir.join("ffi_state_fact_generated.rs"),
         ],
         out_dir,
@@ -3896,11 +3857,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FfiFontGroupBuildInputs".to_string(),
         "TextResetValues".to_string(),
         "AnchorValues".to_string(),
-        "FfiEffectiveLonghandValue".to_string(),
         "FfiUtf16View".to_string(),
-        "EFFECTIVE_LONGHAND_SOURCE_TABLE".to_string(),
-        "EFFECTIVE_LONGHAND_SOURCE_OVERLAY".to_string(),
-        "EFFECTIVE_LONGHAND_SOURCE_SPECIFIED".to_string(),
     ];
     expose_css_pixel_types_as_web_types(&mut computed_values_config);
     // An effect the host samples carries its easing as the compositing crate describes one.
@@ -3976,14 +3933,18 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .get_or_insert_with(String::new)
         .push_str("\nnamespace Web::CSS::StyleEngineFFI { struct FfiAnimationEffectDescriptions; }");
 
-    let libgfx_font_source = manifest_dir.join("../../LibGfx/Rust/src/font.rs");
-    println!("cargo:rerun-if-changed={}", libgfx_font_source.display());
+    // LibGfx describes the font cascade that a style holds.
+    computed_values_config.export.rename.insert(
+        "FrozenFontListRef".to_string(),
+        "Gfx::FFI::FrozenFontListRef".to_string(),
+    );
+    computed_values_config.includes.push("LibGfx/RustFFI.h".to_string());
+
     // The effects whose descriptions and samples cross here are named by their identities.
     declare_animation_effect_id_of_animations_header(&mut computed_values_config);
     generate_ffi_header(
         computed_values_config,
         &[
-            libgfx_font_source,
             manifest_dir.join("src/css/computed_values.rs"),
             manifest_dir.join("src/css/property_metadata.rs"),
             manifest_dir.join("src/css/style_compute.rs"),
@@ -4035,10 +3996,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "NodeFlag".to_string(),
         "NodeKind".to_string(),
     ];
-    tree_builder_config.export.exclude = vec![
-        "ladybird_layout_node_shell_destroy".to_string(),
-        "rust_calc_resolve".to_string(),
-    ];
+    tree_builder_config.export.exclude = vec!["ladybird_layout_node_shell_destroy".to_string()];
     // The groups of a style record are opaque to C++, which holds them by pointer.
     declare_style_record_groups_of_computed_values_header(&mut tree_builder_config);
     expose_css_pixel_types_as_web_types(&mut tree_builder_config);
@@ -4271,7 +4229,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     let mut layout_config = base_config;
     layout_config.namespaces = Some(vec!["Web".to_string(), "Layout".to_string(), "RustFFI".to_string()]);
     layout_config.export.exclude = vec![
-        "rust_calc_resolve".to_string(),
         "rust_calc_root_from_calculated".to_string(),
         "rust_calc_external_resolutions".to_string(),
         "rust_calc_external_resolutions_release".to_string(),
@@ -4351,6 +4308,11 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .export
         .rename
         .insert("NodeRef".to_string(), "GC::Ref<Web::DOM::Node>".to_string());
+    layout_config.export.exclude.push("RawNodeRef".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("RawNodeRef".to_string(), "Web::DOM::Node*".to_string());
     layout_config.export.exclude.push("NullableNodeRef".to_string());
     layout_config
         .export
@@ -4417,6 +4379,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/svg/filter.rs"),
             manifest_dir.join("src/svg/geometry.rs"),
             manifest_dir.join("src/svg/animation.rs"),
+            manifest_dir.join("src/dom/svg_geometry_element.rs"),
             manifest_dir.join("src/dom/svg_graphics_element.rs"),
             manifest_dir.join("src/svg/paint_servers.rs"),
             manifest_dir.join("src/svg/resources.rs"),

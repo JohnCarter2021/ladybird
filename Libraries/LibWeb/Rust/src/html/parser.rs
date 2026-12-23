@@ -57,6 +57,7 @@ use crate::dom::attributes::release_qualified_name;
 use crate::dom::attributes::reserve_attributes;
 use crate::dom::attributes::synchronize_attribute;
 use crate::dom::character_data::replace_data;
+use crate::dom::element_core::ELEMENT_STATE_OPEN_IN_PARSER;
 use crate::dom::element_factory::ElementRegistry;
 use crate::dom::element_factory::create_an_element;
 use crate::dom::element_factory::with_qualified_name;
@@ -106,7 +107,6 @@ use crate::html::fragment_fast_path::newline_then_spaces_string;
 use crate::html::html_element::the_html_element;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::sanitizer_configuration::SanitizerAction;
 use crate::html::sanitizer_configuration::SanitizerConfiguration;
@@ -463,6 +463,18 @@ unsafe extern "C" fn create_an_element_for_the_token(
         }
     }
 
+    // NB: An element that a URL's fragment may indicate notes that it is on the stack of open elements of its
+    //     document's parser, until tree construction pops it, see handle_element_popped(). Tree construction tells of
+    //     exactly these elements as it pops them.
+    if !parser.parsing_fragment
+        && (token_attribute_value(token_attributes, "id").is_some()
+            || (class_id == NodeClassId::HTMLAnchorElement
+                && token_attribute_value(token_attributes, "name").is_some()))
+        && let Some(core) = element.element_core()
+    {
+        core.set_state_flag(ELEMENT_STATE_OPEN_IN_PARSER, true);
+    }
+
     // 17. If sanitizerAction is "Replace with children", then set element's custom element registry to registry.
     if sanitizer_action == SanitizerAction::ReplaceWithChildren {
         set_custom_element_registry(&mut main_thread, element, registry.registry(document));
@@ -574,7 +586,8 @@ unsafe extern "C" fn create_an_element_for_the_token(
     // AD-HOC: The parser sets up SVG script elements like HTML script elements, matching other engines.
     if script::is_script_element_class(element.class_id()) {
         if !parser.parsing_fragment && parser.scripting_mode != ParserScriptingMode::Fragment {
-            script::set_parser_document(&mut main_thread, element, parser_document);
+            let from_source = !parser.with_tokenizer(|tokenizer| tokenizer.is_reading_inserted_input());
+            script::set_parser_document(&mut main_thread, element, parser_document, from_source);
         }
         if parser.scripting_mode != ParserScriptingMode::Fragment {
             script::set_force_async(&mut main_thread, element, false);
@@ -967,9 +980,9 @@ unsafe extern "C" fn declarative_shadow_root_attributes(element: usize) -> u32 {
         .expect("a template is an element");
     let mut result = 0;
     if let Some(mode) = attribute(template, ak::fly_string_raw!("shadowrootmode")) {
-        if equals_ignoring_case(mode.units(), "open") {
+        if mode.units().eq_ignore_ascii_case("open") {
             result |= 1;
-        } else if equals_ignoring_case(mode.units(), "closed") {
+        } else if mode.units().eq_ignore_ascii_case("closed") {
             result |= 2;
         }
     }
@@ -980,7 +993,7 @@ unsafe extern "C" fn declarative_shadow_root_attributes(element: usize) -> u32 {
         result |= 1 << 3;
     }
     if attribute(template, ak::fly_string_raw!("shadowrootslotassignment"))
-        .is_some_and(|slot_assignment| equals_ignoring_case(slot_assignment.units(), "manual"))
+        .is_some_and(|slot_assignment| slot_assignment.units().eq_ignore_ascii_case("manual"))
     {
         result |= 1 << 4;
     }
@@ -1145,6 +1158,17 @@ unsafe extern "C" fn handle_element_popped(element: usize) {
     // the user agent must run the update a style block algorithm.
     if style_element::is_style_element_class(node.class_id()) {
         style_element::did_pop_off_parser_stack_of_open_elements(&mut main_thread, node);
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#finish-parsing-the-children
+    // To finish parsing the children of an element element:
+    // 1. Process internal resource links given element's node document.
+    // NB: Only popping an element that a URL's fragment may indicate can change what the links do.
+    if let Some(core) = node.element_core()
+        && core.has_state_flag(ELEMENT_STATE_OPEN_IN_PARSER)
+    {
+        core.set_state_flag(ELEMENT_STATE_OPEN_IN_PARSER, false);
+        crate::html::link::process_internal_resource_links_for_element(&mut main_thread, node.document(), node);
     }
 
     // SAFETY: As above.
@@ -1363,6 +1387,10 @@ fn label_bytes(units: Utf16StringUnits<'_>) -> Vec<u8> {
 }
 
 impl HtmlParser {
+    pub(crate) fn streaming_body_is_exhausted(&self) -> bool {
+        self.streaming_body_is_exhausted.get()
+    }
+
     /// A new parser of `document`, as `kind` says, whose input stream holds `input_stream`, and whose document has
     /// `source` as its source. Associates it with the document, unless it parses a fragment.
     fn create(
@@ -2075,7 +2103,7 @@ impl HtmlParser {
             //    confidence is currently tentative, then change the encoding to the extracted encoding.
             charset_encoding.or_else(|| {
                 let http_equiv = attribute_in_no_namespace(element, ak::fly_string_raw!("http-equiv"))?;
-                if !equals_ignoring_case(http_equiv.units(), "content-type") {
+                if !http_equiv.units().eq_ignore_ascii_case("content-type") {
                     return None;
                 }
                 let content = attribute(element, ak::fly_string_raw!("content"))?;
@@ -2726,7 +2754,6 @@ pub extern "C" fn rust_html_parser_abort(parser: &HtmlParser, update_readiness: 
 pub enum HtmlParserFlag {
     Aborted,
     Stopped,
-    StreamingBodyIsExhausted,
 }
 
 /// Whether the parser holds `flag`.
@@ -2735,7 +2762,6 @@ pub extern "C" fn rust_html_parser_flag(parser: &HtmlParser, flag: HtmlParserFla
     match flag {
         HtmlParserFlag::Aborted => parser.aborted.get(),
         HtmlParserFlag::Stopped => parser.stop_parsing.get(),
-        HtmlParserFlag::StreamingBodyIsExhausted => parser.streaming_body_is_exhausted.get(),
     }
 }
 

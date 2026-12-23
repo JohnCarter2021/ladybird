@@ -360,6 +360,9 @@ fn validate_command_fields(
             }
             p.array_span_at::<DisplayListGlyph>(offset_of!(DrawGlyphRun, glyphs))?;
             p.enum_at::<GlyphRunOrientation>(offset_of!(DrawGlyphRun, orientation))?;
+            if !p.f32_at(offset_of!(DrawGlyphRun, horizontal_scale)).is_finite() {
+                return Err("Glyph run horizontal scale must be finite");
+            }
         }
         T::FillRect => {
             p.enum_at::<CompositingAndBlendingOperator>(offset_of!(FillRect, compositing_and_blending_operator))?;
@@ -480,6 +483,9 @@ fn validate_command_fields(
             p.array_span_at::<DisplayListGlyph>(offset_of!(PaintTextShadow, glyphs))?;
             p.array_span_at::<TextShadowLayer>(offset_of!(PaintTextShadow, layers))?;
             p.enum_at::<GlyphRunOrientation>(offset_of!(PaintTextShadow, orientation))?;
+            if !p.f32_at(offset_of!(PaintTextShadow, horizontal_scale)).is_finite() {
+                return Err("Text shadow horizontal scale must be finite");
+            }
         }
         T::PaintPathBoxShadow => {
             p.span_at(offset_of!(PaintPathBoxShadow, shape_path_data))?;
@@ -584,7 +590,9 @@ fn validate_command_fields(
                 return Err("Canvas 2D pixels do not fill their size");
             }
             p.enum_at::<Canvas2DColorSpace>(offset_of!(Canvas2DPutPixels, color_space))?;
+            p.bool_at(offset_of!(Canvas2DPutPixels, replaces_every_pixel_of_canvas))?;
         }
+        T::Canvas2DPutImageFrame => p.bool_at(offset_of!(Canvas2DPutImageFrame, replaces_every_pixel_of_canvas))?,
         T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::FillRectWithRoundedCorners
@@ -601,8 +609,7 @@ fn validate_command_fields(
         | T::Canvas2DSave
         | T::Canvas2DRestore
         | T::Canvas2DReset
-        | T::Canvas2DClearCanvas
-        | T::Canvas2DPutImageFrame => {}
+        | T::Canvas2DClearCanvas => {}
     }
     Ok(())
 }

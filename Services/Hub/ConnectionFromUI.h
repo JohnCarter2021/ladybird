@@ -7,6 +7,7 @@
 #pragma once
 
 #include <Hub/HubClientEndpoint.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/FileDownloader.h>
 
@@ -50,9 +51,11 @@ private:
     virtual void crash_reports_changed() override;
     virtual void download_added(WebView::FileDownloader::Download const&) override;
     virtual void download_updated(WebView::FileDownloader::Download const&) override;
+    virtual void detached_downloads_changed(bool) override;
     virtual void download_removed(u64 id, WebView::IsPrivate) override;
 
     FFI::Service const& m_service;
+    IPC::ReplyScope m_extension_requests;
 };
 
 }

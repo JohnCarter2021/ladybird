@@ -44,12 +44,18 @@ namespace Web::Bindings {
 //     declared on the Rust side in Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
 extern "C" {
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable*);
+u16 web_bindings_wrappable_interface_name(Wrappable*);
 RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable*, u16* interface_name);
 }
 
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable* wrappable)
 {
     return wrappable->relevant_global_impl().ptr();
+}
+
+u16 web_bindings_wrappable_interface_name(Wrappable* wrappable)
+{
+    return to_underlying(wrappable->interface_name());
 }
 
 RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable* wrappable, u16* interface_name)
@@ -85,7 +91,7 @@ bool web_bindings_window_has_transient_activation(HTML::Window*);
 void web_bindings_window_consume_user_activation(HTML::Window*);
 void web_bindings_window_give_transient_activation(HTML::Window*);
 bool web_bindings_wrappable_is_dedicated_worker_global_scope(Wrappable*);
-void web_bindings_guess_mime_type_based_on_filename(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
+void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
 
 // What the bucket file system of an environment answered, declared on the Rust side in
 // Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs.
@@ -320,9 +326,9 @@ void web_bindings_file_system_request(HTML::EnvironmentSettingsObject* environme
     }
 }
 
-void web_bindings_guess_mime_type_based_on_filename(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t))
+void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t))
 {
-    auto mime_type = Core::guess_mime_type_based_on_filename({ name, name_length });
+    auto mime_type = Core::mime_type_for_upload({ name, name_length });
     on_mime_type(ctx, mime_type.bytes().data(), mime_type.length());
 }
 
@@ -351,10 +357,11 @@ bool web_bindings_document_is_fully_active(DOM::Document* document)
     return document->is_fully_active();
 }
 
-static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 3);
-static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 7);
-static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsCreate) == 10);
-static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsGet) == 11);
+static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 4);
+static_assert(to_underlying(DOM::PolicyControlledFeature::Gamepad) == 7);
+static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 8);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsCreate) == 11);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsGet) == 12);
 
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document* document, u8 feature)
 {
@@ -712,29 +719,6 @@ bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSetting
     // Only a Window's settings object has a responsible document: the Window's associated Document.
     auto document = settings_object->responsible_document();
     return document && !document->is_fully_active();
-}
-}
-
-// NB: The Rust bindings read and destroy the sequences of objects that the C++ steps of a [RustBindings] member return,
-//     in Libraries/LibWeb/Bindings/Rust/src/bindings/cpp_steps.rs.
-extern "C" {
-
-size_t web_bindings_cpp_steps_object_sequence_length(CppStepsObjectSequence const*);
-size_t web_bindings_cpp_steps_object_sequence_length(CppStepsObjectSequence const* sequence)
-{
-    return sequence->words.size();
-}
-
-u64 web_bindings_cpp_steps_object_sequence_word(CppStepsObjectSequence const*, size_t index);
-u64 web_bindings_cpp_steps_object_sequence_word(CppStepsObjectSequence const* sequence, size_t index)
-{
-    return sequence->words[index];
-}
-
-void web_bindings_destroy_cpp_steps_object_sequence(CppStepsObjectSequence*);
-void web_bindings_destroy_cpp_steps_object_sequence(CppStepsObjectSequence* sequence)
-{
-    delete sequence;
 }
 }
 

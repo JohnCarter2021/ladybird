@@ -144,7 +144,7 @@ public:
 
     void send_headers(u64 request_id, u32 status_code, Vector<HTTP::Header> headers = {})
     {
-        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), move(headers), status_code, Optional<String> {}, Requests::CacheState::NotCached, ByteString {})));
+        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), move(headers), status_code, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false)));
     }
 
     void send_finished(u64 request_id)
@@ -258,7 +258,7 @@ URL::Origin origin_of(StringView url)
 
 NonnullRefPtr<WebView::CanonicalSessionHistoryEntry> initial_history_entry()
 {
-    return MUST(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {})));
+    return MUST(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {}, {})));
 }
 
 WebView::CanonicalBrowsingContext::BrowsingContextAndDocument give_active_document(WebView::CanonicalTraversable& traversable, URL::Origin origin)
@@ -314,7 +314,7 @@ Web::HTML::SerializedEnvironmentSettingsObject settings_claiming_an_origin(WebVi
 
 Web::HTML::NavigationPopulationRequest population_request(WebView::CanonicalNavigable const& navigable, StringView url, Web::HTML::NavigationSourceSnapshot source_snapshot_params = Web::HTML::create_navigation_source_snapshot_without_a_source_document())
 {
-    auto history_entry = Web::HTML::create_pending_session_history_entry_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {}));
+    auto history_entry = Web::HTML::create_pending_session_history_entry_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {}, {}));
     history_entry.url = URL::Parser::basic_parse(url).release_value();
     return {
         .navigable_id = navigable.id(),
@@ -714,6 +714,35 @@ TEST_CASE(a_navigation_to_a_local_file_reads_it_only_when_it_may)
     EXPECT(create_with(directory_url, MayReadLocalFile::Yes).has<Web::HTML::NavigationParamsNullOrError>());
 }
 
+TEST_CASE(navigation_to_a_local_file_with_an_unknown_type)
+{
+    Test::HeadlessTestEnvironment environment { "TestNavigationFetchFileType"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    Test::TemporaryDirectory directory { "TestNavigationFetchFileType"sv };
+
+    auto check = [&](StringView name, StringView contents, StringView expected_type) {
+        auto path = directory.path().append(name).string();
+        auto file = TRY_OR_FAIL(Core::File::open(path, Core::File::OpenMode::Write));
+        TRY_OR_FAIL(file->write_until_depleted(contents.bytes()));
+        file->close();
+
+        Clients clients;
+        auto loader = clients.loader(NetworkLoader::ContentBlocking::Disabled, MayReadLocalFile::Yes);
+        auto request = navigation_request(ByteString::formatted("file://{}", path));
+        auto outcome = make_ref_counted<Outcome>();
+        auto fetch = WebView::fetch(WebView::Application::default_session(), move(request), loader, FetchController::ResponseBody::Delivered, FetchController::ManualRedirects::Processed, recording(outcome));
+        spin_until([&] { return outcome->responses.size() == 1; });
+        EXPECT_EQ(outcome->responses[0]->header_list()->get("Content-Type"sv), Optional<ByteString> { expected_type });
+    };
+
+    check("text.log"sv, "one\ntwo\n"sv, "text/plain"sv);
+    check("binary.log"sv, "one\0two"sv, "application/octet-stream"sv);
+    check("text.xyz"sv, "<!DOCTYPE html><b>text</b>"sv, "text/plain"sv);
+    check("binary.xyz"sv, "\x01\x02"sv, "application/octet-stream"sv);
+    check("text.BIN"sv, "one\n"sv, "application/octet-stream"sv);
+    check("binary.txt"sv, "one\0two"sv, "text/plain"sv);
+}
+
 TEST_CASE(a_navigation_to_a_bundled_resource_is_fetched_only_for_one_of_the_browsers_own_pages)
 {
     Test::HeadlessTestEnvironment environment { "TestNavigationFetchResource"sv };
@@ -759,8 +788,8 @@ TEST_CASE(a_blob_url_is_fetched_from_the_sessions_store)
         .origin = origin,
         .environment_policy_container = {},
     };
-    auto url = "blob:http://a.test/b8b6b0d6-7c3e-4c8e-9d2a-9a1f3f3d1c1a"sv;
-    (void)session.blob_url_store->add_entry(Utf16String::from_utf8(url), move(entry), WeakPtr<WebView::WebContentClient> {});
+    auto url_string = session.blob_url_store->add_an_entry(move(entry), origin, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+    auto url = url_string.bytes_as_string_view();
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
@@ -1641,8 +1670,8 @@ TEST_CASE(a_blob_responses_policy_container_is_its_entrys_after_the_entry_is_rev
         .origin = origin_of("http://a.test/"sv),
         .environment_policy_container = move(environment_policy_container),
     };
-    auto url = "blob:http://a.test/0e2c6c0e-4c55-4c1b-9a43-6c8d0f1c5e2b"sv;
-    (void)session.blob_url_store->add_entry(Utf16String::from_utf8(url), move(entry), WeakPtr<WebView::WebContentClient> {});
+    auto url_string = session.blob_url_store->add_an_entry(move(entry), origin_of("http://a.test/"sv), WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+    auto url = url_string.bytes_as_string_view();
 
     WebView::CanonicalTraversable traversable { { 1, 1 }, initial_history_entry() };
     (void)give_active_document(traversable, URL::Origin::create_opaque());

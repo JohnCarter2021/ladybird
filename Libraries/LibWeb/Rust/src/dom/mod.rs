@@ -20,6 +20,7 @@ pub mod cssom_view;
 pub mod direct_getters;
 pub mod dispatch;
 pub mod document;
+pub mod document_load_event_delayer;
 #[cfg(not(test))]
 pub mod document_loading;
 pub mod editability;
@@ -67,10 +68,12 @@ pub mod remove;
 pub mod render_state_testing;
 pub mod replace;
 pub mod rooted_nodes;
+pub(crate) mod selector_query;
 pub mod shadow_root;
 pub mod slots;
 mod steps;
 pub mod strings;
+pub mod svg_geometry_element;
 pub mod svg_graphics_element;
 #[cfg(test)]
 pub(crate) mod test_tree;

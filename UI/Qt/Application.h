@@ -14,6 +14,7 @@
 #include <LibCore/Forward.h>
 #include <LibCore/Platform/ProcessStatistics.h>
 #include <LibCore/Process.h>
+#include <LibIPC/Reply.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/Page/PageId.h>
@@ -323,11 +324,11 @@ private:
     void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate);
 
     virtual void resolve_external_url_handler(URL::URL const&, WebView::ExternalURLHandlerCallback) const override;
-    void resolve_external_url_handler_for_hub(u64 request_id, URL::URL const&);
-    void launch_external_url(u64 handler_id, u64 request_id, URL::URL const&);
+    void resolve_external_url_handler_for_hub(URL::URL const&, IPC::Reply<Optional<u64>, String, bool>);
+    void launch_external_url(u64 handler_id, URL::URL const&, IPC::Reply<bool>);
     void release_external_url_handler(u64 handler_id);
 
-    void ask_user_for_download_path(u64 request_id, ByteString const& file) const;
+    void ask_user_for_download_path(ByteString const& file, IPC::Reply<Optional<ByteString>> reply) const;
     void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const;
     void display_error_dialog(StringView error_message) const;
     void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version);
@@ -370,6 +371,7 @@ private:
 
     void rebuild_bookmarks_menu() const;
     void show_bookmark_context_menu(Gfx::IntPoint, Optional<BookmarkItem const&>, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id);
+    void show_bookmark_context_menu_for_items(Gfx::IntPoint, ReadonlySpan<String> item_ids, Function<void()> on_move, Function<void()> on_delete);
     NonnullRefPtr<BookmarkPromise> display_add_bookmark_dialog(Optional<String const&> target_folder_id = {}) const;
     NonnullRefPtr<BookmarkPromise> display_edit_bookmark_dialog(BookmarkItem const& current_bookmark, Optional<String const&> parent_folder_id) const;
     NonnullRefPtr<BookmarkPromise> display_add_bookmark_folder_dialog(Optional<String const&> default_title = {}, Optional<String const&> target_folder_id = {}) const;

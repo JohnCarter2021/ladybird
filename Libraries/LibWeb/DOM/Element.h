@@ -16,7 +16,6 @@
 #include <LibGC/RootVector.h>
 #include <LibWeb/ARIA/ARIAMixin.h>
 #include <LibWeb/Animations/Animatable.h>
-#include <LibWeb/Bindings/Element.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/Selector.h>
@@ -251,9 +250,6 @@ public:
     WebIDL::ExceptionOr<GC::Ref<ShadowRoot>> attach_shadow(ShadowRootOptions const&);
     WebIDL::ExceptionOr<void> attach_a_shadow_root(ShadowRootMode mode, bool clonable, bool serializable, bool delegates_focus, SlotAssignmentMode slot_assignment, GC::Ptr<HTML::CustomElementRegistry> registry);
 
-    WebIDL::ExceptionOr<bool> matches(Utf16String const& selectors) const;
-    WebIDL::ExceptionOr<DOM::Element const*> closest(Utf16String const& selectors) const;
-
     int client_top() const;
     int client_left() const;
     [[nodiscard]] double current_css_zoom() const;
@@ -288,10 +284,6 @@ public:
     // Appends the hints the element's attributes map to, as its class maps them, in order.
     void append_presentational_hints(Vector<CSS::PresentationalHint>&) const;
     virtual bool publishes_presentational_hints_on_arrival() const { return false; }
-    // The hints last published for an element that keeps them itself rather than in its rare data.
-    virtual Vector<CSS::PresentationalHint>* own_published_presentational_hint_properties() const { return nullptr; }
-    bool presentational_hint_properties_need_publication(ReadonlySpan<CSS::PresentationalHint>) const;
-    void did_publish_presentational_hint_properties(ReadonlySpan<CSS::PresentationalHint>);
 
     enum class AttributeValueChanged : bool {
         No,
@@ -462,7 +454,6 @@ public:
 
     // The CSSOM object of the element's own declarations, made on first use; null if it has none.
     GC::Ptr<CSS::CSSStyleProperties> inline_style();
-    GC::Ptr<CSS::CSSStyleProperties const> inline_style() const;
     // The element's own declarations, without making their CSSOM object; null if it has none.
     CSS::Parser::ValueParserFFI::DeclarationBlock const* inline_style_declarations() const;
     bool has_inline_style_declarations() const;
@@ -529,7 +520,6 @@ public:
     // Whether the environment `custom_property_data()` answers is the overlay of what the element's or the
     // pseudo-element's own animations sample.
     [[nodiscard]] bool custom_property_data_is_animation_overlay(Optional<CSS::PseudoElement>) const;
-    [[nodiscard]] size_t published_presentational_hint_properties_heap_size() const;
 
     // Publish the environment the element's custom-property data moved to on its record, so the
     // engine reads the environment the element holds.
@@ -692,11 +682,6 @@ public:
 
     Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
-
-    virtual GC::Ptr<GC::Function<void()>> take_lazy_load_resumption_steps(Badge<DOM::Document>)
-    {
-        return nullptr;
-    }
 
     // https://drafts.csswg.org/css-position-4/#in-the-top-layer
     // An element el is in the top layer if el is contained in its node document’s top layer
